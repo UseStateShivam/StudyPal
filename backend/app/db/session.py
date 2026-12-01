@@ -1,5 +1,7 @@
 """StudyPal database session and engine setup."""
 
+import os
+import threading
 from typing import Generator
 from sqlalchemy import create_engine, event, inspect, text
 from sqlalchemy.engine import Engine
@@ -25,7 +27,10 @@ if db_url.startswith("sqlite"):
     @event.listens_for(engine, "connect")
     def _set_sqlite_pragmas(dbapi_connection, _connection_record):
         cursor = dbapi_connection.cursor()
-        cursor.execute("PRAGMA journal_mode=WAL;")
+        try:
+            cursor.execute("PRAGMA journal_mode=WAL;")
+        except Exception:
+            pass
         cursor.execute("PRAGMA busy_timeout=30000;")
         cursor.execute("PRAGMA synchronous=NORMAL;")
         cursor.execute("PRAGMA foreign_keys=ON;")
@@ -35,6 +40,9 @@ if db_url.startswith("sqlite"):
 SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine, future=True)
 
 Base = declarative_base()
+
+_init_lock = threading.Lock()
+_db_initialized = False
 
 
 def ensure_schema_columns(target_engine: Engine = engine) -> None:
@@ -53,8 +61,44 @@ def ensure_schema_columns(target_engine: Engine = engine) -> None:
                     conn.execute(text(f"ALTER TABLE documents ADD COLUMN {col_name} {col_def}"))
 
 
+def init_db_once() -> None:
+    """Ensure schema tables exist even in serverless environments that skip ASGI lifespan."""
+    global _db_initialized
+    if _db_initialized:
+        return
+    with _init_lock:
+        if _db_initialized:
+            return
+        # Import models so Base.metadata knows every table
+        import app.db.models  # noqa: F401
+        Base.metadata.create_all(bind=engine)
+        ensure_schema_columns(engine)
+
+        # In Vercel serverless deployments with an empty database, provision the demo student account
+        if os.getenv("VERCEL") or os.getenv("VERCEL_ENV"):
+            from app.db.models import User
+            from app.core.security import get_password_hash
+            db = SessionLocal()
+            try:
+                if db.query(User.id).first() is None:
+                    db.add(User(
+                        email="demo@studypal.edu",
+                        hashed_password=get_password_hash("StudyPalDemo2026!"),
+                        display_name="Alex Rivera (Demo Student)",
+                        is_active=True,
+                    ))
+                    db.commit()
+            except Exception:
+                db.rollback()
+            finally:
+                db.close()
+
+        _db_initialized = True
+
+
 def get_db() -> Generator[Session, None, None]:
     """Dependency that yields a database session and safely closes it."""
+    init_db_once()
     db = SessionLocal()
     try:
         yield db

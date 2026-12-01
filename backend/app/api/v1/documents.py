@@ -8,6 +8,7 @@ from datetime import datetime, timezone
 from typing import List, Optional
 from pathlib import Path
 from fastapi import APIRouter, Depends, UploadFile, File, BackgroundTasks, Query, status
+from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import FileResponse
 from sqlalchemy.orm import Session
 from app.db.session import get_db, SessionLocal
@@ -301,7 +302,13 @@ async def upload_document(
     db.commit()
     db.refresh(document)
 
-    background_tasks.add_task(process_document_pipeline, document.id)
+    if os.getenv("VERCEL") or os.getenv("VERCEL_ENV"):
+        # Vercel serverless freezes background tasks after returning HTTP response, so process before returning.
+        await run_in_threadpool(process_document_pipeline, document.id)
+        db.refresh(document)
+    else:
+        background_tasks.add_task(process_document_pipeline, document.id)
+
     return _to_document_out(document)
 
 
@@ -421,7 +428,7 @@ def delete_document(
 
 
 @router.post("/documents/{document_id}/reprocess", response_model=DocumentStatusOut)
-def reprocess_document(
+async def reprocess_document(
     document_id: str,
     background_tasks: BackgroundTasks,
     current_user: User = Depends(get_current_user),
@@ -439,5 +446,9 @@ def reprocess_document(
     db.commit()
 
     retrieval_engine.invalidate_course(doc.course_id)
-    background_tasks.add_task(process_document_pipeline, doc.id)
+    if os.getenv("VERCEL") or os.getenv("VERCEL_ENV"):
+        await run_in_threadpool(process_document_pipeline, doc.id)
+        db.refresh(doc)
+    else:
+        background_tasks.add_task(process_document_pipeline, doc.id)
     return doc

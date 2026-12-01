@@ -73,12 +73,20 @@ class Settings(BaseSettings):
         "http://localhost:3000",
     ]
 
+    def _use_tmp_storage(self) -> bool:
+        if os.getenv("VERCEL") or os.getenv("VERCEL_ENV") or os.getenv("AWS_LAMBDA_FUNCTION_NAME"):
+            return True
+        try:
+            return not os.access(str(self.BASE_DIR), os.W_OK)
+        except Exception:
+            return True
+
     def get_database_url(self) -> str:
-        """Resolve relative sqlite:///./ paths against BASE_DIR (or /tmp on Vercel serverless)."""
+        """Resolve relative sqlite:///./ paths against BASE_DIR (or /tmp on read-only/Vercel serverless)."""
         url = self.DATABASE_URL
         if url.startswith("sqlite:///./"):
             rel_name = url[len("sqlite:///./"):]
-            if os.getenv("VERCEL"):
+            if self._use_tmp_storage():
                 abs_path = Path("/tmp/studypal") / rel_name
                 abs_path.parent.mkdir(parents=True, exist_ok=True)
             else:
@@ -87,7 +95,7 @@ class Settings(BaseSettings):
         return url
 
     def get_upload_path(self) -> Path:
-        if os.getenv("VERCEL") and self.UPLOAD_DIR == "./data/uploads":
+        if self._use_tmp_storage() and self.UPLOAD_DIR == "./data/uploads":
             p = Path("/tmp/studypal/uploads")
         else:
             p = Path(self.UPLOAD_DIR)
@@ -97,7 +105,7 @@ class Settings(BaseSettings):
         return p
 
     def get_model_cache_path(self) -> Path:
-        if os.getenv("VERCEL") and self.MODEL_CACHE_DIR == "./models/cache":
+        if self._use_tmp_storage() and self.MODEL_CACHE_DIR == "./models/cache":
             p = Path("/tmp/studypal/models/cache")
         else:
             p = Path(self.MODEL_CACHE_DIR)

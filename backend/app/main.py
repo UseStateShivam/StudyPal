@@ -6,7 +6,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from app.config import settings
 from app.logging_config import setup_logging, logger
-from app.db.session import engine, Base, ensure_schema_columns
+from app.db.session import init_db_once
 from app.api.router import api_router
 from app.core.exceptions import StudyPalException
 
@@ -16,9 +16,7 @@ async def lifespan(app: FastAPI):
     """Application startup and shutdown events."""
     setup_logging()
     logger.info("Initializing StudyPal database tables...")
-    # Auto-create tables and migrate additive columns for local development / SQLite
-    Base.metadata.create_all(bind=engine)
-    ensure_schema_columns(engine)
+    init_db_once()
     logger.info("Database initialized successfully.")
     yield
     logger.info("Shutting down StudyPal...")
