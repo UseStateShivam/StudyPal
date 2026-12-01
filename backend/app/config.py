@@ -74,25 +74,35 @@ class Settings(BaseSettings):
     ]
 
     def get_database_url(self) -> str:
-        """Resolve relative sqlite:///./ paths against BASE_DIR so CWD changes do not split DB files."""
+        """Resolve relative sqlite:///./ paths against BASE_DIR (or /tmp on Vercel serverless)."""
         url = self.DATABASE_URL
         if url.startswith("sqlite:///./"):
             rel_name = url[len("sqlite:///./"):]
-            abs_path = (self.BASE_DIR / rel_name).resolve()
+            if os.getenv("VERCEL"):
+                abs_path = Path("/tmp/studypal") / rel_name
+                abs_path.parent.mkdir(parents=True, exist_ok=True)
+            else:
+                abs_path = (self.BASE_DIR / rel_name).resolve()
             return f"sqlite:///{abs_path.as_posix()}"
         return url
 
     def get_upload_path(self) -> Path:
-        p = Path(self.UPLOAD_DIR)
-        if not p.is_absolute():
-            p = self.BASE_DIR / p
+        if os.getenv("VERCEL") and self.UPLOAD_DIR == "./data/uploads":
+            p = Path("/tmp/studypal/uploads")
+        else:
+            p = Path(self.UPLOAD_DIR)
+            if not p.is_absolute():
+                p = self.BASE_DIR / p
         p.mkdir(parents=True, exist_ok=True)
         return p
 
     def get_model_cache_path(self) -> Path:
-        p = Path(self.MODEL_CACHE_DIR)
-        if not p.is_absolute():
-            p = self.BASE_DIR / p
+        if os.getenv("VERCEL") and self.MODEL_CACHE_DIR == "./models/cache":
+            p = Path("/tmp/studypal/models/cache")
+        else:
+            p = Path(self.MODEL_CACHE_DIR)
+            if not p.is_absolute():
+                p = self.BASE_DIR / p
         p.mkdir(parents=True, exist_ok=True)
         return p
 
