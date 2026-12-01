@@ -1,13 +1,13 @@
 import React, { useState } from 'react';
 import { useNavigate } from 'react-router-dom';
-import { api } from '../../lib/api';
+import { api, getApiErrorMessage } from '../../lib/api';
 import { AuthResponse } from '../../types';
-import { BookOpen, Sparkles, ArrowRight, Lock, Mail, User as UserIcon } from 'lucide-react';
+import { BookOpen, ArrowRight, Lock, Mail, User as UserIcon } from 'lucide-react';
 
 export const AuthPage: React.FC = () => {
   const [isRegister, setIsRegister] = useState(false);
-  const [email, setEmail] = useState('demo@studypal.edu');
-  const [password, setPassword] = useState('StudyPalDemo2026!');
+  const [email, setEmail] = useState('');
+  const [password, setPassword] = useState('');
   const [displayName, setDisplayName] = useState('');
   const [error, setError] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
@@ -23,7 +23,7 @@ export const AuthPage: React.FC = () => {
         const res = await api.post<AuthResponse>('/auth/register', {
           email,
           password,
-          display_name: displayName || email.split('@')[0],
+          display_name: displayName.trim() || email.split('@')[0],
         });
         localStorage.setItem('studypal_token', res.data.access_token);
         localStorage.setItem('studypal_user', JSON.stringify(res.data.user));
@@ -39,83 +39,133 @@ export const AuthPage: React.FC = () => {
         localStorage.setItem('studypal_user', JSON.stringify(res.data.user));
         navigate('/dashboard');
       }
-    } catch (err: any) {
-      setError(err.response?.data?.detail?.message || err.response?.data?.detail || 'Authentication failed');
+    } catch (err) {
+      setError(getApiErrorMessage(err, 'Authentication failed. Please verify your credentials.'));
     } finally {
       setLoading(false);
     }
   };
 
-  return (
-    <div className="min-h-screen bg-slate-950 flex flex-col justify-center py-12 sm:px-6 lg:px-8 relative overflow-hidden">
-      {/* Background glow effects */}
-      <div className="absolute top-1/4 left-1/2 -translate-x-1/2 -translate-y-1/2 w-[600px] h-[350px] bg-sky-500/10 blur-[120px] rounded-full pointer-events-none" />
+  const handleFillDemo = () => {
+    setIsRegister(false);
+    setEmail('demo@studypal.edu');
+    setPassword('StudyPalDemo2026!');
+    setError(null);
+  };
 
-      <div className="sm:mx-auto sm:w-full sm:max-w-md text-center z-10">
-        <div className="inline-flex items-center justify-center p-3 bg-sky-500/10 border border-sky-500/20 rounded-2xl mb-4 text-sky-400">
-          <BookOpen className="w-8 h-8 mr-2" />
-          <span className="text-2xl font-bold tracking-tight text-white">StudyPal</span>
+  return (
+    <div className="min-h-screen bg-paper text-ink grid grid-cols-1 lg:grid-cols-12">
+      {/* Left Editorial Column */}
+      <div className="lg:col-span-6 bg-rail border-b lg:border-b-0 lg:border-r border-hairline px-8 py-12 lg:px-16 lg:py-16 flex flex-col justify-between">
+        <div>
+          <div className="inline-flex items-center gap-2.5">
+            <span className="w-8 h-8 rounded-md bg-cobalt-700 text-white flex items-center justify-center">
+              <BookOpen className="w-4 h-4" />
+            </span>
+            <span className="font-serif text-xl font-semibold tracking-tight text-ink">StudyPal</span>
+          </div>
+
+          <div className="mt-12 max-w-md">
+            <p className="text-xs font-mono uppercase tracking-widest text-ink-subtle mb-3">
+              Course Reader &amp; Mastery Studio
+            </p>
+            <h1 className="font-serif text-3xl sm:text-4xl font-medium tracking-tight text-ink leading-[1.15]">
+              Turn full textbooks and course notes into a structured study plan.
+            </h1>
+            <p className="mt-4 text-sm text-ink-muted leading-relaxed">
+              Upload entire PDF books or lecture packets. StudyPal indexes every page locally, groups related
+              concepts, builds verifiable practice quizzes from your text, and tracks topic mastery over time.
+            </p>
+          </div>
         </div>
-        <h2 className="text-3xl font-extrabold text-white tracking-tight">
-          {isRegister ? 'Create your account' : 'Welcome back'}
-        </h2>
-        <p className="mt-2 text-sm text-slate-400">
-          Intelligent, ML-grounded study recommendations from your own notes.
-        </p>
+
+        <ol className="mt-10 lg:mt-0 space-y-3.5 text-sm border-t border-hairline pt-8 max-w-md">
+          <li className="flex items-start gap-3">
+            <span className="font-mono text-xs text-cobalt-700 font-semibold mt-0.5">01</span>
+            <span className="text-ink-muted">
+              <strong className="text-ink font-medium">Upload books &amp; PDFs</strong> — page-preserving extraction up to 150 MB with table of contents reader.
+            </span>
+          </li>
+          <li className="flex items-start gap-3">
+            <span className="font-mono text-xs text-cobalt-700 font-semibold mt-0.5">02</span>
+            <span className="text-ink-muted">
+              <strong className="text-ink font-medium">Search exact citations</strong> — hybrid lexical &amp; semantic retrieval anchored to page numbers.
+            </span>
+          </li>
+          <li className="flex items-start gap-3">
+            <span className="font-mono text-xs text-cobalt-700 font-semibold mt-0.5">03</span>
+            <span className="text-ink-muted">
+              <strong className="text-ink font-medium">Test &amp; track mastery</strong> — book-extracted quizzes paired with Bayesian Knowledge Tracing.
+            </span>
+          </li>
+        </ol>
       </div>
 
-      <div className="mt-8 sm:mx-auto sm:w-full sm:max-w-md z-10">
-        <div className="bg-slate-900/80 backdrop-blur-xl py-8 px-4 shadow-2xl border border-slate-800 sm:rounded-2xl sm:px-10">
+      {/* Right Auth Form Column */}
+      <div className="lg:col-span-6 flex items-center justify-center px-6 py-12 sm:px-12">
+        <div className="w-full max-w-md bg-surface border border-hairline rounded-lg p-7 sm:p-9 shadow-sm">
+          <div className="mb-6">
+            <h2 className="font-serif text-2xl font-medium text-ink">
+              {isRegister ? 'Create student account' : 'Sign in to your workspace'}
+            </h2>
+            <p className="text-xs text-ink-subtle mt-1">
+              {isRegister
+                ? 'Start a new library to upload your books and lecture notes.'
+                : 'Access your courses, uploaded books, and quiz history.'}
+            </p>
+          </div>
+
           {error && (
-            <div className="mb-4 p-3 bg-rose-500/10 border border-rose-500/20 rounded-lg text-rose-400 text-sm">
+            <div className="mb-4 px-3.5 py-2.5 bg-red-50 border border-red-200 rounded-md text-red-800 text-xs leading-relaxed">
               {error}
             </div>
           )}
 
-          <form className="space-y-5" onSubmit={handleSubmit}>
+          <form className="space-y-4" onSubmit={handleSubmit}>
             {isRegister && (
               <div>
-                <label className="block text-sm font-medium text-slate-300 mb-1.5">Full Name</label>
+                <label className="block text-xs font-medium text-ink-muted mb-1.5">Full Name</label>
                 <div className="relative">
-                  <UserIcon className="w-5 h-5 absolute left-3 top-3 text-slate-500" />
+                  <UserIcon className="w-4 h-4 absolute left-3 top-2.5 text-ink-subtle" />
                   <input
                     type="text"
                     required
                     value={displayName}
                     onChange={(e) => setDisplayName(e.target.value)}
                     placeholder="Alex Rivera"
-                    className="w-full pl-10 pr-4 py-2.5 bg-slate-950 border border-slate-700 rounded-xl text-white placeholder-slate-500 focus:outline-none focus:border-sky-500 focus:ring-1 focus:ring-sky-500 text-sm transition"
+                    className="w-full pl-9 pr-3 py-2 bg-paper border border-hairline rounded-md text-ink placeholder-ink-subtle text-sm focus:outline-none focus:border-cobalt-600 focus:bg-surface transition"
                   />
                 </div>
               </div>
             )}
 
             <div>
-              <label className="block text-sm font-medium text-slate-300 mb-1.5">Email address</label>
+              <label className="block text-xs font-medium text-ink-muted mb-1.5">Email Address</label>
               <div className="relative">
-                <Mail className="w-5 h-5 absolute left-3 top-3 text-slate-500" />
+                <Mail className="w-4 h-4 absolute left-3 top-2.5 text-ink-subtle" />
                 <input
                   type="email"
                   required
                   value={email}
                   onChange={(e) => setEmail(e.target.value)}
                   placeholder="student@university.edu"
-                  className="w-full pl-10 pr-4 py-2.5 bg-slate-950 border border-slate-700 rounded-xl text-white placeholder-slate-500 focus:outline-none focus:border-sky-500 focus:ring-1 focus:ring-sky-500 text-sm transition"
+                  className="w-full pl-9 pr-3 py-2 bg-paper border border-hairline rounded-md text-ink placeholder-ink-subtle text-sm focus:outline-none focus:border-cobalt-600 focus:bg-surface transition"
                 />
               </div>
             </div>
 
             <div>
-              <label className="block text-sm font-medium text-slate-300 mb-1.5">Password</label>
+              <label className="block text-xs font-medium text-ink-muted mb-1.5">Password</label>
               <div className="relative">
-                <Lock className="w-5 h-5 absolute left-3 top-3 text-slate-500" />
+                <Lock className="w-4 h-4 absolute left-3 top-2.5 text-ink-subtle" />
                 <input
                   type="password"
                   required
+                  minLength={6}
                   value={password}
                   onChange={(e) => setPassword(e.target.value)}
-                  placeholder="••••••••••••"
-                  className="w-full pl-10 pr-4 py-2.5 bg-slate-950 border border-slate-700 rounded-xl text-white placeholder-slate-500 focus:outline-none focus:border-sky-500 focus:ring-1 focus:ring-sky-500 text-sm transition"
+                  placeholder="Minimum 6 characters"
+                  className="w-full pl-9 pr-3 py-2 bg-paper border border-hairline rounded-md text-ink placeholder-ink-subtle text-sm focus:outline-none focus:border-cobalt-600 focus:bg-surface transition"
                 />
               </div>
             </div>
@@ -123,36 +173,36 @@ export const AuthPage: React.FC = () => {
             <button
               type="submit"
               disabled={loading}
-              className="w-full flex justify-center items-center py-3 px-4 border border-transparent rounded-xl text-sm font-semibold text-white bg-sky-600 hover:bg-sky-500 focus:outline-none focus:ring-2 focus:ring-offset-2 focus:ring-sky-500 transition shadow-lg shadow-sky-600/30 disabled:opacity-50 cursor-pointer"
+              className="w-full flex justify-center items-center py-2.5 px-4 rounded-md text-sm font-semibold text-white bg-cobalt-700 hover:bg-cobalt-800 transition disabled:opacity-50"
             >
-              {loading ? (
-                'Processing...'
-              ) : (
+              {loading ? 'Signing in...' : (
                 <>
-                  {isRegister ? 'Register Account' : 'Sign in'}
+                  <span>{isRegister ? 'Create Account' : 'Sign In'}</span>
                   <ArrowRight className="ml-2 w-4 h-4" />
                 </>
               )}
             </button>
           </form>
 
-          <div className="mt-6 text-center">
+          <div className="mt-5 flex items-center justify-between text-xs pt-4 border-t border-hairline">
             <button
               type="button"
               onClick={() => {
                 setIsRegister(!isRegister);
                 setError(null);
               }}
-              className="text-sm font-medium text-sky-400 hover:text-sky-300 transition"
+              className="font-medium text-cobalt-700 hover:underline"
             >
-              {isRegister ? 'Already have an account? Sign in' : "Don't have an account? Register"}
+              {isRegister ? 'Already have an account? Sign in' : 'Need an account? Register'}
             </button>
-          </div>
 
-          <div className="mt-6 pt-4 border-t border-slate-800 text-center">
-            <p className="text-xs text-slate-500">
-              Demo Credentials: <span className="text-slate-300 font-mono">demo@studypal.edu</span> / <span className="text-slate-300 font-mono">StudyPalDemo2026!</span>
-            </p>
+            <button
+              type="button"
+              onClick={handleFillDemo}
+              className="text-ink-subtle hover:text-ink underline"
+            >
+              Fill demo account
+            </button>
           </div>
         </div>
       </div>

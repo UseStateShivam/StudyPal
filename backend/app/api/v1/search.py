@@ -1,6 +1,5 @@
-"""Search and Retrieval API router: execute grounded hybrid question retrieval across student notes."""
+"""Search and Retrieval API router: execute grounded hybrid question retrieval across student notes and books."""
 
-from typing import List, Dict, Any
 from fastapi import APIRouter, Depends
 from sqlalchemy.orm import Session
 from app.db.session import get_db
@@ -20,14 +19,22 @@ def search_course_materials(
     db: Session = Depends(get_db),
 ):
     """
-    Search student's course notes using lexical (TF-IDF), semantic (dense embedding), or hybrid retrieval.
-    Zero generative AI hallucination: returns exact passages extracted directly from uploaded notes.
+    Search student's course notes/books using lexical (TF-IDF), semantic (dense embedding), or hybrid retrieval.
+    Zero generative AI hallucination: returns exact passages extracted directly from uploaded materials.
     """
-    chunks = db.query(DocumentChunk).filter(DocumentChunk.course_id == course.id).all()
+    query = db.query(DocumentChunk).filter(DocumentChunk.course_id == course.id)
+    if search_req.document_id:
+        query = query.filter(DocumentChunk.document_id == search_req.document_id)
+    if search_req.topic_id:
+        query = query.filter(DocumentChunk.topic_id == search_req.topic_id)
+
+    chunks = query.order_by(DocumentChunk.document_id.asc(), DocumentChunk.chunk_index.asc()).all()
+    method = search_req.retrieval_method or settings.RETRIEVAL_METHOD
+
     if not chunks:
         return SearchResponse(
             query=search_req.query,
-            retrieval_method_used=search_req.retrieval_method or settings.RETRIEVAL_METHOD,
+            retrieval_method_used=method,
             total_results=0,
             results=[],
         )
@@ -45,7 +52,6 @@ def search_course_materials(
         for c in chunks
     ]
 
-    method = search_req.retrieval_method or settings.RETRIEVAL_METHOD
     ranked_chunks = retrieval_engine.search_hybrid(
         course_id=course.id,
         query=search_req.query,
@@ -53,32 +59,34 @@ def search_course_materials(
         alpha=settings.HYBRID_ALPHA,
         top_k=search_req.top_k or settings.TOP_K_RETRIEVAL,
         mode=method,
+        diversify=True,
     )
 
-    # Document map for original filenames
-    doc_ids = list(set([c["document_id"] for c, _ in ranked_chunks]))
+    # Filter out exact zero matches in lexical TF-IDF mode so unrelated passages aren't returned as matches
+    if method == "tfidf":
+        ranked_chunks = [(c, s) for c, s in ranked_chunks if s > 1e-6]
+
+    doc_ids = list({c["document_id"] for c, _ in ranked_chunks})
     docs = db.query(Document).filter(Document.id.in_(doc_ids)).all() if doc_ids else []
     doc_map = {d.id: d.original_filename for d in docs}
 
-    # Topic map for topic labels
-    topic_ids = list(set([c["topic_id"] for c, _ in ranked_chunks if c["topic_id"]]))
+    topic_ids = list({c["topic_id"] for c, _ in ranked_chunks if c.get("topic_id")})
     topics = db.query(Topic).filter(Topic.id.in_(topic_ids)).all() if topic_ids else []
     topic_map = {t.id: t.label for t in topics}
 
-    items = []
-    for c_dict, score in ranked_chunks:
-        items.append(
-            SearchResultItem(
-                chunk_id=c_dict["id"],
-                document_id=c_dict["document_id"],
-                document_title=doc_map.get(c_dict["document_id"], "Unknown Document"),
-                passage=c_dict["text_content"],
-                page_number=c_dict.get("page_number"),
-                similarity_score=round(float(score), 4),
-                retrieval_method=method,
-                topic_label=topic_map.get(c_dict.get("topic_id"), "General"),
-            )
+    items = [
+        SearchResultItem(
+            chunk_id=c_dict["id"],
+            document_id=c_dict["document_id"],
+            document_title=doc_map.get(c_dict["document_id"], "Unknown Document"),
+            passage=c_dict["text_content"],
+            page_number=c_dict.get("page_number"),
+            similarity_score=round(float(score), 4),
+            retrieval_method=method,
+            topic_label=topic_map.get(c_dict.get("topic_id"), "General"),
         )
+        for c_dict, score in ranked_chunks
+    ]
 
     return SearchResponse(
         query=search_req.query,

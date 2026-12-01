@@ -21,6 +21,14 @@ export interface Course {
   updated_at: string;
   document_count: number;
   topic_count: number;
+  chunk_count?: number;
+  question_count?: number;
+}
+
+export interface DocumentOutlineItem {
+  level: number;
+  title: string;
+  page: number;
 }
 
 export interface DocumentItem {
@@ -30,11 +38,34 @@ export interface DocumentItem {
   file_type: string;
   file_size_bytes: number;
   processing_status: 'pending' | 'processing' | 'completed' | 'failed';
+  processing_stage?: string;
+  progress_pct: number;
   error_message?: string;
   total_pages?: number;
   chunk_count: number;
+  toc?: DocumentOutlineItem[];
   uploaded_at: string;
   completed_at?: string;
+}
+
+export interface DocumentChunkItem {
+  id: string;
+  chunk_index: number;
+  text_content: string;
+  page_number?: number;
+  word_count: number;
+  topic_id?: string;
+}
+
+export interface DocumentChunksPage {
+  document_id: string;
+  original_filename: string;
+  total_pages?: number;
+  total_chunks: number;
+  offset: number;
+  limit: number;
+  toc: DocumentOutlineItem[];
+  chunks: DocumentChunkItem[];
 }
 
 export interface TopicItem {
@@ -46,7 +77,25 @@ export interface TopicItem {
   keywords?: string;
   summary?: string;
   chunk_count: number;
+  page_start?: number;
+  page_end?: number;
+  question_count?: number;
   created_at: string;
+}
+
+export interface TopicRelatedContent {
+  topic_id: string;
+  label: string;
+  representative_chunks: DocumentChunkItem[];
+  contributing_documents: string[];
+}
+
+export interface ReclusterResult {
+  course_id: string;
+  status: string;
+  n_clusters: number;
+  silhouette_score: number;
+  topics: TopicItem[];
 }
 
 export interface SearchResultItem {
@@ -70,10 +119,18 @@ export interface SearchResponse {
 export interface QuizQuestion {
   id: string;
   topic_id: string;
+  topic_label?: string;
   question_text: string;
   options: string[];
   difficulty: string;
   provenance: string;
+}
+
+export interface QuizGenerateResult {
+  course_id: string;
+  generated_count: number;
+  total_active_questions: number;
+  topics_covered: number;
 }
 
 export interface QuizSession {
@@ -94,6 +151,18 @@ export interface QuizAnswerResult {
   feedback: string;
 }
 
+export interface QuizHistoryItem {
+  session_id: string;
+  topic_id?: string;
+  topic_label: string;
+  total_questions: number;
+  correct_answers: number;
+  score_percentage: number;
+  is_completed: boolean;
+  started_at: string;
+  completed_at?: string;
+}
+
 export interface LearnerTopicState {
   topic_id: string;
   topic_label: string;
@@ -101,6 +170,8 @@ export interface LearnerTopicState {
   total_attempts: number;
   correct_attempts: number;
   last_practiced_at?: string;
+  weakness_probability?: number | null;
+  weakness_status?: string;
 }
 
 export interface CourseProgressOverview {
@@ -109,6 +180,7 @@ export interface CourseProgressOverview {
   total_quizzes_taken: number;
   total_questions_answered: number;
   overall_accuracy: number;
+  weakness_model_status?: string;
   topics_state: LearnerTopicState[];
   mastery_timeline: Array<{
     timestamp: string;
@@ -124,7 +196,7 @@ export interface RecommendationItem {
   priority_rank: number;
   revision_score: number;
   mastery_probability: number;
-  weakness_probability?: number;
+  weakness_probability?: number | null;
   has_attempted_quizzes: boolean;
   primary_reason: string;
   recommended_action: string;
@@ -140,5 +212,6 @@ export interface RecommendationResponse {
   course_id: string;
   is_cold_start: boolean;
   recommendation_mode: 'content-based' | 'personalised-learner';
+  weakness_model_status?: string;
   recommendations: RecommendationItem[];
 }

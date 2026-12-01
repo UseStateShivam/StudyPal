@@ -3,7 +3,16 @@
 @tailwind utilities;
 
 @layer base {
-  body {
-    @apply bg-slate-900 text-slate-100 antialiased font-sans selection:bg-sky-500 selection:text-white min-h-screen;
+  html {
+    background-color: #F7F6F2;
+    color: #18181B;
   }
+
+  body {
+    @apply bg-paper text-ink antialiased font-sans selection:bg-cobalt-100 selection:text-cobalt-800 min-h-screen;
+  }
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
 }

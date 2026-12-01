@@ -90,9 +90,12 @@ class Document(Base):
     file_size_bytes = Column(Integer, nullable=False)
     content_checksum = Column(String(64), nullable=False)  # sha256
     processing_status = Column(String(20), default="pending", nullable=False)  # pending, processing, completed, failed
+    processing_stage = Column(String(120), nullable=True)
+    progress_pct = Column(Integer, default=0, nullable=False)
     error_message = Column(Text, nullable=True)
     total_pages = Column(Integer, nullable=True)
     chunk_count = Column(Integer, default=0, nullable=False)
+    toc_json = Column(Text, nullable=True)  # Serialized PDF outline / chapter entries
     pipeline_version = Column(String(50), default="v1.0", nullable=False)
     uploaded_at = Column(DateTime(timezone=True), default=utc_now, nullable=False)
     completed_at = Column(DateTime(timezone=True), nullable=True)

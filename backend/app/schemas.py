@@ -2,7 +2,7 @@
 
 from datetime import datetime
 from typing import List, Optional, Any, Dict
-from pydantic import BaseModel, EmailStr, Field
+from pydantic import BaseModel, ConfigDict, EmailStr, Field
 
 
 # ==========================================
@@ -27,14 +27,13 @@ class UserLogin(BaseModel):
 
 
 class UserOut(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
     id: str
     email: str
     display_name: str
     is_active: bool
     created_at: datetime
-
-    class Config:
-        from_attributes = True
 
 
 # ==========================================
@@ -52,6 +51,8 @@ class CourseUpdate(BaseModel):
 
 
 class CourseOut(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
     id: str
     owner_id: str
     name: str
@@ -60,41 +61,55 @@ class CourseOut(BaseModel):
     updated_at: datetime
     document_count: Optional[int] = 0
     topic_count: Optional[int] = 0
-
-    class Config:
-        from_attributes = True
+    chunk_count: Optional[int] = 0
+    question_count: Optional[int] = 0
 
 
 # ==========================================
 # Document Schemas
 # ==========================================
 
+class DocumentOutlineItem(BaseModel):
+    level: int
+    title: str
+    page: int
+
+
 class DocumentOut(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
     id: str
     course_id: str
     original_filename: str
     file_type: str
     file_size_bytes: int
     processing_status: str
+    processing_stage: Optional[str] = None
+    progress_pct: int = 0
     error_message: Optional[str] = None
     total_pages: Optional[int] = None
     chunk_count: int
+    toc: List[DocumentOutlineItem] = Field(default_factory=list)
     uploaded_at: datetime
     completed_at: Optional[datetime] = None
 
-    class Config:
-        from_attributes = True
-
 
 class DocumentStatusOut(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
     id: str
     processing_status: str
+    processing_stage: Optional[str] = None
+    progress_pct: int = 0
     error_message: Optional[str] = None
+    total_pages: Optional[int] = None
     chunk_count: int
     completed_at: Optional[datetime] = None
 
 
 class DocumentChunkOut(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
     id: str
     chunk_index: int
     text_content: str
@@ -102,8 +117,16 @@ class DocumentChunkOut(BaseModel):
     word_count: int
     topic_id: Optional[str] = None
 
-    class Config:
-        from_attributes = True
+
+class DocumentChunksPageOut(BaseModel):
+    document_id: str
+    original_filename: str
+    total_pages: Optional[int] = None
+    total_chunks: int
+    offset: int
+    limit: int
+    toc: List[DocumentOutlineItem] = Field(default_factory=list)
+    chunks: List[DocumentChunkOut]
 
 
 # ==========================================
@@ -115,6 +138,8 @@ class TopicUpdate(BaseModel):
 
 
 class TopicOut(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
     id: str
     course_id: str
     cluster_index: int
@@ -123,10 +148,10 @@ class TopicOut(BaseModel):
     keywords: Optional[str] = None
     summary: Optional[str] = None
     chunk_count: int
+    page_start: Optional[int] = None
+    page_end: Optional[int] = None
+    question_count: int = 0
     created_at: datetime
-
-    class Config:
-        from_attributes = True
 
 
 class TopicRelatedContentOut(BaseModel):
@@ -134,6 +159,18 @@ class TopicRelatedContentOut(BaseModel):
     label: str
     representative_chunks: List[DocumentChunkOut]
     contributing_documents: List[str]
+
+
+class ReclusterRequest(BaseModel):
+    n_clusters: Optional[int] = Field(default=None, ge=2, le=20)
+
+
+class ReclusterResult(BaseModel):
+    course_id: str
+    status: str
+    n_clusters: int
+    silhouette_score: float
+    topics: List[TopicOut]
 
 
 # ==========================================
@@ -144,6 +181,8 @@ class SearchRequest(BaseModel):
     query: str = Field(min_length=1, max_length=500)
     retrieval_method: Optional[str] = "hybrid"  # "tfidf", "embedding", "hybrid"
     top_k: Optional[int] = Field(default=5, ge=1, le=20)
+    document_id: Optional[str] = None
+    topic_id: Optional[str] = None
 
 
 class SearchResultItem(BaseModel):
@@ -169,15 +208,28 @@ class SearchResponse(BaseModel):
 # ==========================================
 
 class QuizQuestionOut(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
     id: str
     topic_id: str
+    topic_label: Optional[str] = None
     question_text: str
     options: List[str]
     difficulty: str
     provenance: str
 
-    class Config:
-        from_attributes = True
+
+class QuizGenerateRequest(BaseModel):
+    topic_id: Optional[str] = None
+    questions_per_topic: int = Field(default=6, ge=2, le=20)
+    replace_extracted: bool = False
+
+
+class QuizGenerateResult(BaseModel):
+    course_id: str
+    generated_count: int
+    total_active_questions: int
+    topics_covered: int
 
 
 class QuizSessionCreate(BaseModel):
@@ -217,20 +269,33 @@ class QuizSessionCompleteResult(BaseModel):
     topic_mastery_updates: Dict[str, float]
 
 
+class QuizHistoryItem(BaseModel):
+    session_id: str
+    topic_id: Optional[str] = None
+    topic_label: str
+    total_questions: int
+    correct_answers: int
+    score_percentage: float
+    is_completed: bool
+    started_at: datetime
+    completed_at: Optional[datetime] = None
+
+
 # ==========================================
 # Learner / Progress Schemas
 # ==========================================
 
 class LearnerTopicStateOut(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
     topic_id: str
     topic_label: str
     mastery_probability: float
     total_attempts: int
     correct_attempts: int
     last_practiced_at: Optional[datetime] = None
-
-    class Config:
-        from_attributes = True
+    weakness_probability: Optional[float] = None
+    weakness_status: Optional[str] = None
 
 
 class CourseProgressOverview(BaseModel):
@@ -239,6 +304,7 @@ class CourseProgressOverview(BaseModel):
     total_quizzes_taken: int
     total_questions_answered: int
     overall_accuracy: float
+    weakness_model_status: str = "fallback_insufficient_training_history"
     topics_state: List[LearnerTopicStateOut]
     mastery_timeline: List[Dict[str, Any]]
 
@@ -265,4 +331,5 @@ class RecommendationResponse(BaseModel):
     course_id: str
     is_cold_start: bool
     recommendation_mode: str  # "content-based" or "personalised-learner"
+    weakness_model_status: str = "fallback_insufficient_training_history"
     recommendations: List[RecommendationItem]

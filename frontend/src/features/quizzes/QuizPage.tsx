@@ -1,41 +1,111 @@
-import React, { useState, useEffect } from 'react';
-import { api } from '../../lib/api';
-import { Course, QuizSession, QuizQuestion, QuizAnswerResult } from '../../types';
-import { HelpCircle, CheckCircle2, XCircle, ArrowRight, RotateCcw, Award } from 'lucide-react';
+import React, { useState, useEffect, useCallback } from 'react';
+import { Link, useSearchParams } from 'react-router-dom';
+import { api, getApiErrorMessage } from '../../lib/api';
+import { useCourses } from '../../context/CourseContext';
+import {
+  TopicItem,
+  QuizSession,
+  QuizAnswerResult,
+  QuizHistoryItem,
+  QuizGenerateResult,
+} from '../../types';
+import { CheckCircle2, XCircle, ArrowRight, RotateCcw, RefreshCw } from 'lucide-react';
+
+const OPTION_LETTERS = ['A', 'B', 'C', 'D', 'E', 'F'];
 
 export const QuizPage: React.FC = () => {
-  const [courses, setCourses] = useState<Course[]>([]);
-  const [selectedCourse, setSelectedCourse] = useState<Course | null>(null);
+  const { activeCourse, refreshCourses } = useCourses();
+  const [searchParams] = useSearchParams();
+  const urlTopicId = searchParams.get('topicId') || '';
+
+  const [topics, setTopics] = useState<TopicItem[]>([]);
+  const [history, setHistory] = useState<QuizHistoryItem[]>([]);
+  const [selectedTopicId, setSelectedTopicId] = useState<string>(urlTopicId);
+  const [questionCount, setQuestionCount] = useState<number>(5);
+
   const [session, setSession] = useState<QuizSession | null>(null);
   const [currentIdx, setCurrentIdx] = useState(0);
   const [selectedOption, setSelectedOption] = useState<number | null>(null);
   const [answerResult, setAnswerResult] = useState<QuizAnswerResult | null>(null);
   const [isCompleted, setIsCompleted] = useState(false);
-  const [scoreSummary, setScoreSummary] = useState<{ total: number; correct: number } | null>(null);
+  const [scoreSummary, setScoreSummary] = useState<{
+    total: number;
+    correct: number;
+    scorePct: number;
+    topicUpdates: Record<string, number>;
+  } | null>(null);
+
   const [loading, setLoading] = useState(false);
+  const [generating, setGenerating] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [notice, setNotice] = useState<string | null>(null);
 
   useEffect(() => {
-    loadCourses();
-  }, []);
+    if (urlTopicId) {
+      setSelectedTopicId(urlTopicId);
+    }
+  }, [urlTopicId]);
 
-  const loadCourses = async () => {
+  const loadQuizSetupData = useCallback(async (courseId: string) => {
     try {
-      const res = await api.get<Course[]>('/courses');
-      setCourses(res.data);
-      if (res.data.length > 0) {
-        setSelectedCourse(res.data[0]);
+      const [tRes, hRes] = await Promise.all([
+        api.get<TopicItem[]>(`/courses/${courseId}/topics`),
+        api.get<QuizHistoryItem[]>(`/courses/${courseId}/quiz-history`),
+      ]);
+      setTopics(tRes.data);
+      setHistory(hRes.data);
+      if (urlTopicId && tRes.data.some((t) => t.id === urlTopicId)) {
+        setSelectedTopicId(urlTopicId);
+      } else {
+        setSelectedTopicId((prev) => (tRes.data.some((t) => t.id === prev) ? prev : ''));
       }
     } catch (e) {
       console.error(e);
     }
+  }, [urlTopicId]);
+
+  useEffect(() => {
+    setSession(null);
+    setIsCompleted(false);
+    setScoreSummary(null);
+    setError(null);
+    setNotice(null);
+    if (activeCourse?.id) {
+      loadQuizSetupData(activeCourse.id);
+    }
+  }, [activeCourse?.id, loadQuizSetupData]);
+
+  const handleGenerateQuestions = async () => {
+    if (!activeCourse) return;
+    setGenerating(true);
+    setError(null);
+    setNotice(null);
+    try {
+      const res = await api.post<QuizGenerateResult>(`/courses/${activeCourse.id}/quizzes/generate`, {
+        topic_id: selectedTopicId || undefined,
+        questions_per_topic: 6,
+      });
+      setNotice(
+        `Added ${res.data.generated_count} new book-grounded questions (${res.data.total_active_questions} total active).`
+      );
+      await loadQuizSetupData(activeCourse.id);
+      await refreshCourses(activeCourse.id);
+    } catch (err) {
+      setError(getApiErrorMessage(err, 'Could not generate quiz questions.'));
+    } finally {
+      setGenerating(false);
+    }
   };
 
   const handleStartQuiz = async () => {
-    if (!selectedCourse) return;
+    if (!activeCourse) return;
     setLoading(true);
+    setError(null);
+    setNotice(null);
     try {
-      const res = await api.post<QuizSession>(`/courses/${selectedCourse.id}/quizzes/sessions`, {
-        question_count: 5,
+      const res = await api.post<QuizSession>(`/courses/${activeCourse.id}/quizzes/sessions`, {
+        topic_id: selectedTopicId || undefined,
+        question_count: questionCount,
       });
       setSession(res.data);
       setCurrentIdx(0);
@@ -43,8 +113,8 @@ export const QuizPage: React.FC = () => {
       setAnswerResult(null);
       setIsCompleted(false);
       setScoreSummary(null);
-    } catch (err: any) {
-      alert(err.response?.data?.detail?.message || 'Could not start quiz session');
+    } catch (err) {
+      setError(getApiErrorMessage(err, 'Could not start quiz session.'));
     } finally {
       setLoading(false);
     }
@@ -53,14 +123,15 @@ export const QuizPage: React.FC = () => {
   const handleSubmitAnswer = async () => {
     if (!session || selectedOption === null) return;
     const currentQ = session.questions[currentIdx];
+    setError(null);
     try {
       const res = await api.post<QuizAnswerResult>(`/quiz-sessions/${session.session_id}/answers`, {
         question_id: currentQ.id,
         selected_option_index: selectedOption,
       });
       setAnswerResult(res.data);
-    } catch (e) {
-      console.error(e);
+    } catch (err) {
+      setError(getApiErrorMessage(err, 'Failed to submit answer.'));
     }
   };
 
@@ -71,176 +142,373 @@ export const QuizPage: React.FC = () => {
       setSelectedOption(null);
       setAnswerResult(null);
     } else {
-      // Finalize session
       try {
         const res = await api.post(`/quiz-sessions/${session.session_id}/submit`);
         setScoreSummary({
           total: res.data.total_questions,
           correct: res.data.correct_answers,
+          scorePct: res.data.score_percentage,
+          topicUpdates: res.data.topic_mastery_updates || {},
         });
         setIsCompleted(true);
-      } catch (e) {
-        console.error(e);
+        if (activeCourse) {
+          loadQuizSetupData(activeCourse.id);
+        }
+      } catch (err) {
+        setError(getApiErrorMessage(err, 'Failed to finalize quiz session.'));
       }
     }
   };
 
-  if (!session) {
+  // Active Session Completion Screen
+  if (session && isCompleted && scoreSummary) {
     return (
-      <div className="max-w-xl mx-auto py-12 text-center space-y-6">
-        <div className="p-4 bg-sky-500/10 border border-sky-500/20 rounded-2xl w-16 h-16 flex items-center justify-center mx-auto text-sky-400">
-          <HelpCircle className="w-8 h-8" />
-        </div>
-        <div>
-          <h1 className="text-2xl font-bold text-white">Diagnostic & Practice Quiz</h1>
-          <p className="text-slate-400 text-sm mt-2">
-            Practice questions curated from your notes. Correct answers dynamically update your Bayesian Knowledge Tracing mastery model.
-          </p>
-        </div>
-
-        <button
-          onClick={handleStartQuiz}
-          disabled={loading || !selectedCourse}
-          className="px-8 py-3 bg-sky-600 hover:bg-sky-500 text-white font-semibold rounded-xl shadow-lg shadow-sky-600/30 transition disabled:opacity-50 cursor-pointer"
-        >
-          {loading ? 'Preparing Questions...' : 'Start 5-Question Quiz'}
-        </button>
-      </div>
-    );
-  }
-
-  if (isCompleted && scoreSummary) {
-    return (
-      <div className="max-w-xl mx-auto py-12 text-center space-y-6 bg-slate-900 border border-slate-800 rounded-3xl p-8 mt-6">
-        <div className="p-4 bg-emerald-500/10 border border-emerald-500/20 rounded-full w-20 h-20 flex items-center justify-center mx-auto text-emerald-400">
-          <Award className="w-10 h-10" />
-        </div>
-        <div>
-          <h2 className="text-2xl font-extrabold text-white">Quiz Session Completed!</h2>
-          <p className="text-slate-400 text-sm mt-1">Your BKT learner mastery probabilities have been updated.</p>
-        </div>
-
-        <div className="p-6 bg-slate-950 rounded-2xl border border-slate-800">
-          <div className="text-4xl font-extrabold text-sky-400">
-            {scoreSummary.correct} / {scoreSummary.total}
+      <div className="max-w-2xl mx-auto py-8">
+        <div className="bg-surface border border-hairline rounded-lg p-8 space-y-6">
+          <div className="pb-5 border-b border-hairline">
+            <p className="text-xs font-mono uppercase tracking-wider text-ink-subtle">Session Complete</p>
+            <h1 className="font-serif text-3xl font-medium text-ink mt-1">
+              You scored {scoreSummary.correct} of {scoreSummary.total} ({scoreSummary.scorePct.toFixed(0)}%)
+            </h1>
+            <p className="text-sm text-ink-muted mt-1">
+              Bayesian Knowledge Tracing mastery probabilities have been updated for all practiced topics.
+            </p>
           </div>
-          <div className="text-sm font-semibold text-slate-400 mt-1">
-            Score: {((scoreSummary.correct / scoreSummary.total) * 100).toFixed(0)}%
-          </div>
-        </div>
 
-        <button
-          onClick={() => setSession(null)}
-          className="inline-flex items-center px-6 py-2.5 bg-sky-600 hover:bg-sky-500 text-white font-medium rounded-xl transition shadow-lg shadow-sky-600/30"
-        >
-          <RotateCcw className="w-4 h-4 mr-2" />
-          Take Another Quiz
-        </button>
-      </div>
-    );
-  }
-
-  const currentQ = session.questions[currentIdx];
-
-  return (
-    <div className="max-w-2xl mx-auto space-y-6">
-      {/* Quiz Progress Header */}
-      <div className="flex items-center justify-between text-xs font-semibold text-slate-400 uppercase tracking-wider">
-        <span>Question {currentIdx + 1} of {session.total_questions}</span>
-        <span className="px-2 py-0.5 bg-slate-800 rounded text-slate-300">
-          Difficulty: {currentQ.difficulty}
-        </span>
-      </div>
-
-      <div className="w-full bg-slate-800 h-1.5 rounded-full overflow-hidden">
-        <div
-          className="bg-sky-500 h-full transition-all duration-300"
-          style={{ width: `${((currentIdx + 1) / session.total_questions) * 100}%` }}
-        />
-      </div>
-
-      {/* Question Card */}
-      <div className="bg-slate-900 border border-slate-800 p-6 md:p-8 rounded-2xl shadow-xl space-y-6">
-        <h2 className="text-lg md:text-xl font-bold text-white leading-relaxed">
-          {currentQ.question_text}
-        </h2>
-
-        {/* Options */}
-        <div className="space-y-3">
-          {currentQ.options.map((opt, i) => {
-            const isSelected = selectedOption === i;
-            let optionStyle = 'border-slate-800 bg-slate-950/60 hover:border-slate-700 text-slate-200';
-
-            if (answerResult) {
-              if (i === answerResult.correct_option_index) {
-                optionStyle = 'border-emerald-500/50 bg-emerald-500/10 text-emerald-300';
-              } else if (isSelected && !answerResult.is_correct) {
-                optionStyle = 'border-rose-500/50 bg-rose-500/10 text-rose-300';
-              }
-            } else if (isSelected) {
-              optionStyle = 'border-sky-500 bg-sky-500/10 text-white ring-1 ring-sky-500';
-            }
-
-            return (
-              <div
-                key={i}
-                onClick={() => {
-                  if (!answerResult) setSelectedOption(i);
-                }}
-                className={`p-4 rounded-xl border text-sm font-medium transition cursor-pointer flex items-center justify-between ${optionStyle}`}
-              >
-                <span>{opt}</span>
-                {answerResult && i === answerResult.correct_option_index && (
-                  <CheckCircle2 className="w-5 h-5 text-emerald-400 shrink-0 ml-2" />
-                )}
-                {answerResult && isSelected && !answerResult.is_correct && (
-                  <XCircle className="w-5 h-5 text-rose-400 shrink-0 ml-2" />
-                )}
+          {Object.keys(scoreSummary.topicUpdates).length > 0 && (
+            <div className="space-y-2.5">
+              <h2 className="text-xs font-semibold uppercase tracking-wider text-ink-subtle">
+                Updated Topic Mastery
+              </h2>
+              <div className="divide-y divide-hairline border border-hairline rounded-md">
+                {Object.entries(scoreSummary.topicUpdates).map(([tid, val]) => {
+                  const tLabel = topics.find((t) => t.id === tid)?.label || 'Topic';
+                  return (
+                    <div key={tid} className="px-4 py-2.5 flex items-center justify-between text-sm">
+                      <span className="font-medium text-ink">{tLabel}</span>
+                      <span className="font-mono font-semibold text-cobalt-700">
+                        {(val * 100).toFixed(1)}%
+                      </span>
+                    </div>
+                  );
+                })}
               </div>
-            );
-          })}
+            </div>
+          )}
+
+          <div className="flex flex-wrap items-center gap-3 pt-2">
+            <button
+              type="button"
+              onClick={() => setSession(null)}
+              className="inline-flex items-center gap-1.5 px-4 py-2 bg-cobalt-700 hover:bg-cobalt-800 text-white text-xs font-semibold rounded-md transition"
+            >
+              <RotateCcw className="w-3.5 h-3.5" />
+              New Quiz Session
+            </button>
+            <Link
+              to="/progress"
+              className="px-4 py-2 border border-hairline bg-paper hover:bg-rail text-ink text-xs font-semibold rounded-md transition"
+            >
+              View Mastery Progress
+            </Link>
+            <Link
+              to="/recommendations"
+              className="px-4 py-2 border border-hairline bg-paper hover:bg-rail text-ink text-xs font-semibold rounded-md transition"
+            >
+              Updated Revision Plan
+            </Link>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  // Active Quiz Question Runner
+  if (session) {
+    const currentQ = session.questions[currentIdx];
+
+    return (
+      <div className="max-w-2xl mx-auto space-y-5">
+        <div className="flex items-center justify-between text-xs font-mono text-ink-subtle">
+          <span>
+            Question {currentIdx + 1} of {session.total_questions}
+            {currentQ.topic_label ? ` · ${currentQ.topic_label}` : ''}
+          </span>
+          <div className="flex items-center gap-2">
+            <span className="px-2 py-0.5 bg-surface border border-hairline rounded text-ink-muted capitalize">
+              {currentQ.difficulty}
+            </span>
+            <span className="px-2 py-0.5 bg-paper border border-hairline rounded text-ink-subtle">
+              {currentQ.provenance === 'extracted' ? 'Book-Extracted' : 'Curated'}
+            </span>
+          </div>
         </div>
 
-        {/* Feedback & Explanation Banner */}
-        {answerResult && (
+        <div className="w-full bg-rail h-1.5 rounded-full overflow-hidden">
           <div
-            className={`p-4 rounded-xl border text-sm ${
-              answerResult.is_correct
-                ? 'bg-emerald-500/10 border-emerald-500/20 text-emerald-300'
-                : 'bg-rose-500/10 border-rose-500/20 text-rose-300'
-            }`}
-          >
-            <p className="font-bold mb-1">{answerResult.feedback}</p>
-            {answerResult.explanation && (
-              <p className="text-xs text-slate-300 mt-1">{answerResult.explanation}</p>
-            )}
-            <div className="mt-2 text-[11px] text-slate-400 font-mono">
-              Updated BKT Mastery: {(answerResult.updated_mastery_probability * 100).toFixed(1)}%
-            </div>
+            className="bg-cobalt-700 h-full transition-all duration-300"
+            style={{ width: `${((currentIdx + 1) / session.total_questions) * 100}%` }}
+          />
+        </div>
+
+        {error && (
+          <div className="p-3 bg-red-50 border border-red-200 rounded-md text-xs text-red-800">
+            {error}
           </div>
         )}
 
-        {/* Action Button */}
-        <div className="flex justify-end pt-2">
-          {!answerResult ? (
-            <button
-              onClick={handleSubmitAnswer}
-              disabled={selectedOption === null}
-              className="px-6 py-2.5 bg-sky-600 hover:bg-sky-500 text-white font-semibold text-sm rounded-xl transition shadow-lg shadow-sky-600/30 disabled:opacity-50 cursor-pointer"
+        <div className="bg-surface border border-hairline rounded-lg p-6 sm:p-8 space-y-6">
+          <h2 className="font-serif text-xl font-medium text-ink leading-relaxed">
+            {currentQ.question_text}
+          </h2>
+
+          <div className="space-y-2.5">
+            {currentQ.options.map((opt, i) => {
+              const isSelected = selectedOption === i;
+              let style = 'border-hairline bg-paper/50 hover:bg-paper text-ink';
+              if (answerResult) {
+                if (i === answerResult.correct_option_index) {
+                  style = 'border-emerald-600 bg-emerald-50 text-emerald-950';
+                } else if (isSelected && !answerResult.is_correct) {
+                  style = 'border-red-600 bg-red-50 text-red-950';
+                } else {
+                  style = 'border-hairline bg-surface text-ink-subtle opacity-70';
+                }
+              } else if (isSelected) {
+                style = 'border-cobalt-700 bg-cobalt-50/70 text-ink ring-1 ring-cobalt-700';
+              }
+
+              return (
+                <button
+                  key={i}
+                  type="button"
+                  disabled={Boolean(answerResult)}
+                  onClick={() => setSelectedOption(i)}
+                  className={`w-full text-left p-3.5 rounded-md border text-sm transition flex items-center justify-between gap-3 ${style}`}
+                >
+                  <div className="flex items-start gap-3">
+                    <span className="font-mono text-xs font-semibold px-1.5 py-0.5 rounded bg-surface border border-hairline text-ink-muted shrink-0">
+                      {OPTION_LETTERS[i] || i + 1}
+                    </span>
+                    <span className="leading-snug">{opt}</span>
+                  </div>
+
+                  {answerResult && i === answerResult.correct_option_index && (
+                    <CheckCircle2 className="w-4 h-4 text-emerald-700 shrink-0" />
+                  )}
+                  {answerResult && isSelected && !answerResult.is_correct && (
+                    <XCircle className="w-4 h-4 text-red-700 shrink-0" />
+                  )}
+                </button>
+              );
+            })}
+          </div>
+
+          {answerResult && (
+            <div
+              className={`p-4 rounded-md border text-xs space-y-1.5 ${
+                answerResult.is_correct
+                  ? 'bg-emerald-50 border-emerald-200 text-emerald-950'
+                  : 'bg-red-50 border-red-200 text-red-950'
+              }`}
             >
-              Submit Answer
-            </button>
-          ) : (
-            <button
-              onClick={handleNextQuestion}
-              className="inline-flex items-center px-6 py-2.5 bg-sky-600 hover:bg-sky-500 text-white font-semibold text-sm rounded-xl transition shadow-lg shadow-sky-600/30 cursor-pointer"
-            >
-              {currentIdx + 1 < session.total_questions ? 'Next Question' : 'View Results'}
-              <ArrowRight className="w-4 h-4 ml-2" />
-            </button>
+              <div className="flex items-center justify-between font-semibold">
+                <span>{answerResult.feedback}</span>
+                <span className="font-mono">
+                  Topic Mastery: {(answerResult.updated_mastery_probability * 100).toFixed(1)}%
+                </span>
+              </div>
+              {answerResult.explanation && (
+                <p className="text-ink-muted leading-relaxed">{answerResult.explanation}</p>
+              )}
+            </div>
           )}
+
+          <div className="flex items-center justify-between pt-2 border-t border-hairline">
+            <button
+              type="button"
+              onClick={() => setSession(null)}
+              className="text-xs text-ink-subtle hover:text-ink"
+            >
+              Exit quiz
+            </button>
+
+            {!answerResult ? (
+              <button
+                type="button"
+                onClick={handleSubmitAnswer}
+                disabled={selectedOption === null}
+                className="px-5 py-2 bg-cobalt-700 hover:bg-cobalt-800 text-white font-semibold text-sm rounded-md transition disabled:opacity-40"
+              >
+                Check Answer
+              </button>
+            ) : (
+              <button
+                type="button"
+                onClick={handleNextQuestion}
+                className="inline-flex items-center gap-1.5 px-5 py-2 bg-cobalt-700 hover:bg-cobalt-800 text-white font-semibold text-sm rounded-md transition"
+              >
+                {currentIdx + 1 < session.total_questions ? 'Next Question' : 'Finish & View Score'}
+                <ArrowRight className="w-4 h-4" />
+              </button>
+            )}
+          </div>
         </div>
       </div>
+    );
+  }
+
+  // Setup & History View
+  const hasContent = (activeCourse?.chunk_count ?? 0) > 0 || (activeCourse?.question_count ?? 0) > 0;
+
+  return (
+    <div className="space-y-6">
+      <div className="pb-5 border-b border-hairline">
+        <p className="text-xs font-mono uppercase tracking-wider text-ink-subtle">Self-Testing</p>
+        <h1 className="font-serif text-3xl font-medium text-ink tracking-tight mt-1">
+          Practice Quizzes from Your Course Material
+        </h1>
+        <p className="text-sm text-ink-muted mt-1">
+          Questions are extracted directly from your uploaded book pages with source citations.
+          Each response updates Bayesian Knowledge Tracing mastery on the server.
+        </p>
+      </div>
+
+      {!activeCourse ? (
+        <div className="bg-surface border border-hairline rounded-lg p-10 text-center text-sm text-ink-subtle">
+          Create or select a course first.
+        </div>
+      ) : !hasContent ? (
+        <div className="bg-surface border border-hairline rounded-lg p-10 text-center space-y-3">
+          <p className="text-sm font-medium text-ink">No indexed book or notes found in this course</p>
+          <p className="text-xs text-ink-subtle">
+            Upload a PDF book or lecture notes in the Library first — quiz questions will be extracted automatically.
+          </p>
+          <Link
+            to="/courses"
+            className="inline-flex items-center px-3.5 py-2 bg-cobalt-700 text-white text-xs font-semibold rounded-md hover:bg-cobalt-800"
+          >
+            Upload Book / Notes
+          </Link>
+        </div>
+      ) : (
+        <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
+          {/* Quiz Launcher */}
+          <div className="lg:col-span-6 bg-surface border border-hairline rounded-lg p-6 space-y-5">
+            <h2 className="text-base font-semibold text-ink">Configure Quiz Session</h2>
+
+            {error && (
+              <div className="p-3 bg-red-50 border border-red-200 rounded-md text-xs text-red-800">
+                {error}
+              </div>
+            )}
+            {notice && (
+              <div className="p-3 bg-cobalt-50 border border-cobalt-100 rounded-md text-xs text-cobalt-800">
+                {notice}
+              </div>
+            )}
+
+            <div className="space-y-4">
+              <div>
+                <label htmlFor="quiz-topic-select" className="block text-xs font-medium text-ink-muted mb-1.5">
+                  Topic Scope
+                </label>
+                <select
+                  id="quiz-topic-select"
+                  value={selectedTopicId}
+                  onChange={(e) => setSelectedTopicId(e.target.value)}
+                  className="w-full px-3 py-2 bg-paper border border-hairline rounded-md text-sm text-ink focus:outline-none focus:border-cobalt-600"
+                >
+                  <option value="">All Topics (Mixed Review)</option>
+                  {topics.map((t) => (
+                    <option key={t.id} value={t.id}>
+                      {t.label} ({t.question_count ?? 0} questions)
+                    </option>
+                  ))}
+                </select>
+              </div>
+
+              <div>
+                <label className="block text-xs font-medium text-ink-muted mb-1.5">
+                  Number of Questions
+                </label>
+                <div className="flex gap-2">
+                  {[5, 10, 15].map((n) => (
+                    <button
+                      key={n}
+                      type="button"
+                      onClick={() => setQuestionCount(n)}
+                      className={`px-4 py-1.5 rounded-md text-xs font-mono font-semibold border transition ${
+                        questionCount === n
+                          ? 'bg-cobalt-700 text-white border-cobalt-700'
+                          : 'bg-paper text-ink-muted border-hairline hover:text-ink'
+                      }`}
+                    >
+                      {n} Qs
+                    </button>
+                  ))}
+                </div>
+              </div>
+            </div>
+
+            <div className="pt-2 flex flex-wrap items-center gap-3">
+              <button
+                type="button"
+                onClick={handleStartQuiz}
+                disabled={loading}
+                className="px-5 py-2.5 bg-cobalt-700 hover:bg-cobalt-800 text-white text-sm font-semibold rounded-md transition disabled:opacity-50"
+              >
+                {loading ? 'Preparing Quiz...' : 'Start Quiz'}
+              </button>
+
+              <button
+                type="button"
+                onClick={handleGenerateQuestions}
+                disabled={generating}
+                className="inline-flex items-center gap-1.5 px-3.5 py-2.5 border border-hairline bg-paper hover:bg-rail text-ink text-xs font-medium rounded-md transition disabled:opacity-50"
+              >
+                <RefreshCw className={`w-3.5 h-3.5 ${generating ? 'animate-spin' : ''}`} />
+                {generating ? 'Extracting...' : 'Generate More from Book'}
+              </button>
+            </div>
+          </div>
+
+          {/* Quiz History */}
+          <div className="lg:col-span-6 bg-surface border border-hairline rounded-lg overflow-hidden">
+            <div className="px-5 py-4 border-b border-hairline">
+              <h2 className="text-base font-semibold text-ink">Recent Quiz Sessions</h2>
+              <p className="text-xs text-ink-subtle mt-0.5">Recorded attempts in {activeCourse.name}</p>
+            </div>
+
+            {history.length === 0 ? (
+              <div className="p-8 text-center text-xs text-ink-subtle">
+                No quizzes taken in this course yet. Start your first session on the left.
+              </div>
+            ) : (
+              <div className="divide-y divide-hairline">
+                {history.map((h) => (
+                  <div key={h.session_id} className="px-5 py-3.5 flex items-center justify-between gap-4">
+                    <div className="min-w-0">
+                      <p className="text-sm font-medium text-ink truncate">{h.topic_label}</p>
+                      <p className="text-[11px] font-mono text-ink-subtle mt-0.5">
+                        {new Date(h.started_at).toLocaleDateString()} · {h.is_completed ? 'Completed' : 'In progress'}
+                      </p>
+                    </div>
+                    <div className="text-right shrink-0">
+                      <span className="font-mono text-sm font-semibold text-ink tabular-nums">
+                        {h.correct_answers}/{h.total_questions}
+                      </span>
+                      <span className="ml-2 font-mono text-xs text-ink-subtle">
+                        ({h.score_percentage.toFixed(0)}%)
+                      </span>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+        </div>
+      )}
     </div>
   );
 };

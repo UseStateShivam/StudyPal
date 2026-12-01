@@ -1,14 +1,8 @@
 import React, { useEffect, useState } from 'react';
+import { Link } from 'react-router-dom';
 import { api } from '../../lib/api';
-import { Course, CourseProgressOverview } from '../../types';
-import {
-  TrendingUp,
-  Award,
-  CheckCircle,
-  Clock,
-  BarChart2,
-  Calendar
-} from 'lucide-react';
+import { useCourses } from '../../context/CourseContext';
+import { CourseProgressOverview } from '../../types';
 import {
   LineChart,
   Line,
@@ -16,171 +10,229 @@ import {
   YAxis,
   CartesianGrid,
   Tooltip,
-  ResponsiveContainer
+  ResponsiveContainer,
 } from 'recharts';
 
 export const ProgressPage: React.FC = () => {
-  const [courses, setCourses] = useState<Course[]>([]);
-  const [selectedCourse, setSelectedCourse] = useState<Course | null>(null);
+  const { activeCourse } = useCourses();
   const [progress, setProgress] = useState<CourseProgressOverview | null>(null);
   const [loading, setLoading] = useState(false);
 
   useEffect(() => {
-    loadCourses();
-  }, []);
-
-  const loadCourses = async () => {
-    try {
-      setLoading(true);
-      const res = await api.get<Course[]>('/courses');
-      setCourses(res.data);
-      if (res.data.length > 0) {
-        selectCourse(res.data[0]);
-      }
-    } catch (e) {
-      console.error(e);
-    } finally {
-      setLoading(false);
+    if (!activeCourse?.id) {
+      setProgress(null);
+      return;
     }
-  };
-
-  const selectCourse = async (course: Course) => {
-    setSelectedCourse(course);
-    try {
-      const res = await api.get<CourseProgressOverview>(`/courses/${course.id}/progress`);
-      setProgress(res.data);
-    } catch (e) {
-      console.error(e);
-    }
-  };
+    setLoading(true);
+    api
+      .get<CourseProgressOverview>(`/courses/${activeCourse.id}/progress`)
+      .then((res) => setProgress(res.data))
+      .catch(console.error)
+      .finally(() => setLoading(false));
+  }, [activeCourse?.id]);
 
   return (
-    <div className="space-y-8">
-      <div>
-        <h1 className="text-2xl font-bold text-white">Student Mastery & Progress Analytics</h1>
-        <p className="text-sm text-slate-400 mt-1">
-          Bayesian Knowledge Tracing (BKT) dynamically estimates concept mastery over practice history.
+    <div className="space-y-6">
+      <div className="pb-5 border-b border-hairline">
+        <p className="text-xs font-mono uppercase tracking-wider text-ink-subtle">Learning Analytics</p>
+        <h1 className="font-serif text-3xl font-medium text-ink tracking-tight mt-1">
+          Topic Mastery &amp; Practice History
+        </h1>
+        <p className="text-sm text-ink-muted mt-1">
+          Mastery estimates are updated via Bayesian Knowledge Tracing after every submitted quiz answer.
+          Values reflect probabilistic practice estimates, not fixed grades.
         </p>
       </div>
 
-      {progress && (
+      {loading ? (
+        <div className="py-16 text-center text-sm text-ink-subtle">Loading mastery data...</div>
+      ) : !progress ? (
+        <div className="bg-surface border border-hairline rounded-lg p-10 text-center text-sm text-ink-subtle">
+          Select or create a course to view progress.
+        </div>
+      ) : (
         <>
-          {/* Progress KPIs */}
-          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-5">
-            <div className="bg-slate-900 border border-slate-800 p-5 rounded-2xl">
-              <div className="text-xs font-medium text-slate-400 uppercase tracking-wider mb-2">
+          {/* Compact KPI Strip */}
+          <div className="bg-surface border border-hairline rounded-lg grid grid-cols-2 lg:grid-cols-4 divide-y lg:divide-y-0 sm:divide-x divide-hairline">
+            <div className="p-4">
+              <div className="text-[11px] font-medium text-ink-subtle uppercase tracking-wider">
                 Overall Course Mastery
               </div>
-              <div className="text-3xl font-extrabold text-sky-400">
+              <div className="mt-1 text-2xl font-semibold font-mono tabular-nums text-cobalt-700">
                 {(progress.overall_mastery * 100).toFixed(1)}%
               </div>
-              <p className="text-xs text-slate-500 mt-1">Average across topics</p>
+              <div className="text-xs text-ink-subtle mt-0.5">Mean BKT across topics</div>
             </div>
 
-            <div className="bg-slate-900 border border-slate-800 p-5 rounded-2xl">
-              <div className="text-xs font-medium text-slate-400 uppercase tracking-wider mb-2">
+            <div className="p-4">
+              <div className="text-[11px] font-medium text-ink-subtle uppercase tracking-wider">
                 Quiz Sessions
               </div>
-              <div className="text-3xl font-extrabold text-white">
+              <div className="mt-1 text-2xl font-semibold font-mono tabular-nums text-ink">
                 {progress.total_quizzes_taken}
               </div>
-              <p className="text-xs text-slate-500 mt-1">Completed practice runs</p>
+              <div className="text-xs text-ink-subtle mt-0.5">Sessions recorded</div>
             </div>
 
-            <div className="bg-slate-900 border border-slate-800 p-5 rounded-2xl">
-              <div className="text-xs font-medium text-slate-400 uppercase tracking-wider mb-2">
+            <div className="p-4">
+              <div className="text-[11px] font-medium text-ink-subtle uppercase tracking-wider">
                 Questions Answered
               </div>
-              <div className="text-3xl font-extrabold text-white">
+              <div className="mt-1 text-2xl font-semibold font-mono tabular-nums text-ink">
                 {progress.total_questions_answered}
               </div>
-              <p className="text-xs text-slate-500 mt-1">Total recorded attempts</p>
+              <div className="text-xs text-ink-subtle mt-0.5">Total attempts</div>
             </div>
 
-            <div className="bg-slate-900 border border-slate-800 p-5 rounded-2xl">
-              <div className="text-xs font-medium text-slate-400 uppercase tracking-wider mb-2">
-                Overall Accuracy
+            <div className="p-4">
+              <div className="text-[11px] font-medium text-ink-subtle uppercase tracking-wider">
+                Quiz Accuracy
               </div>
-              <div className="text-3xl font-extrabold text-emerald-400">
+              <div className="mt-1 text-2xl font-semibold font-mono tabular-nums text-emerald-700">
                 {progress.overall_accuracy.toFixed(1)}%
               </div>
-              <p className="text-xs text-slate-500 mt-1">Correct answer ratio</p>
+              <div className="text-xs text-ink-subtle mt-0.5">
+                {progress.weakness_model_status?.startsWith('trained_')
+                  ? `Classifier active (${progress.weakness_model_status.replace('trained_', '')})`
+                  : 'Weakness model: prior mode (<20 answers)'}
+              </div>
             </div>
           </div>
 
-          {/* Topic-Level Breakdown Table */}
-          <div className="bg-slate-900 border border-slate-800 rounded-2xl p-6">
-            <h2 className="text-lg font-bold text-white mb-4">Topic Mastery Breakdown</h2>
-            <div className="space-y-4">
-              {progress.topics_state.map((t) => (
-                <div
-                  key={t.topic_id}
-                  className="p-4 bg-slate-950/60 border border-slate-800 rounded-xl flex flex-col sm:flex-row sm:items-center justify-between gap-4"
-                >
-                  <div className="min-w-0">
-                    <p className="text-sm font-bold text-white truncate">{t.topic_label}</p>
-                    <p className="text-xs text-slate-500 mt-0.5">
-                      {t.total_attempts} attempts • {t.correct_attempts} correct
-                      {t.last_practiced_at && ` • Last practiced ${new Date(t.last_practiced_at).toLocaleDateString()}`}
-                    </p>
-                  </div>
-
-                  <div className="flex items-center gap-4 shrink-0">
-                    <div className="w-32 bg-slate-800 h-2 rounded-full overflow-hidden">
-                      <div
-                        className="bg-sky-500 h-full rounded-full transition-all duration-300"
-                        style={{ width: `${t.mastery_probability * 100}%` }}
-                      />
-                    </div>
-                    <span className="text-sm font-mono font-bold text-white w-12 text-right">
-                      {(t.mastery_probability * 100).toFixed(0)}%
-                    </span>
-                  </div>
-                </div>
-              ))}
+          {/* Topic Breakdown Table */}
+          <section className="bg-surface border border-hairline rounded-lg overflow-hidden">
+            <div className="px-5 py-4 border-b border-hairline flex items-center justify-between">
+              <h2 className="text-base font-semibold text-ink">Topic Mastery Breakdown</h2>
+              <Link to="/quiz" className="text-xs font-semibold text-cobalt-700 hover:underline">
+                Take Practice Quiz →
+              </Link>
             </div>
-          </div>
+
+            {progress.topics_state.length === 0 ? (
+              <div className="p-8 text-center text-sm text-ink-subtle">
+                No topics discovered yet. Upload course documents in the Library first.
+              </div>
+            ) : (
+              <div className="overflow-x-auto">
+                <table className="w-full text-left border-collapse text-sm">
+                  <thead>
+                    <tr className="border-b border-hairline bg-paper text-[11px] uppercase tracking-wider text-ink-subtle">
+                      <th className="py-2.5 px-5 font-semibold">Topic</th>
+                      <th className="py-2.5 px-4 font-semibold">Attempts</th>
+                      <th className="py-2.5 px-4 font-semibold">Accuracy</th>
+                      <th className="py-2.5 px-4 font-semibold">Mastery Estimate</th>
+                      <th className="py-2.5 px-5 font-semibold text-right">Action</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-hairline">
+                    {progress.topics_state.map((t) => {
+                      const accPct =
+                        t.total_attempts > 0
+                          ? `${((t.correct_attempts / t.total_attempts) * 100).toFixed(0)}%`
+                          : '—';
+                      return (
+                        <tr key={t.topic_id} className="hover:bg-paper/60">
+                          <td className="py-3 px-5">
+                            <div className="font-medium text-ink">{t.topic_label}</div>
+                            {t.last_practiced_at && (
+                              <div className="text-[11px] text-ink-subtle">
+                                Last practiced {new Date(t.last_practiced_at).toLocaleDateString()}
+                              </div>
+                            )}
+                          </td>
+                          <td className="py-3 px-4 font-mono text-xs text-ink-muted tabular-nums">
+                            {t.correct_attempts}/{t.total_attempts}
+                          </td>
+                          <td className="py-3 px-4 font-mono text-xs text-ink-muted tabular-nums">
+                            {accPct}
+                          </td>
+                          <td className="py-3 px-4">
+                            <div className="flex items-center gap-3">
+                              <div className="w-28 bg-rail h-2 rounded-full overflow-hidden">
+                                <div
+                                  className="bg-cobalt-700 h-full rounded-full transition-all duration-300"
+                                  style={{ width: `${Math.round(t.mastery_probability * 100)}%` }}
+                                />
+                              </div>
+                              <span className="font-mono text-xs font-semibold text-ink tabular-nums">
+                                {(t.mastery_probability * 100).toFixed(0)}%
+                              </span>
+                            </div>
+                          </td>
+                          <td className="py-3 px-5 text-right">
+                            <Link
+                              to={`/quiz?topicId=${t.topic_id}`}
+                              className="text-xs font-medium text-cobalt-700 hover:underline"
+                            >
+                              Quiz
+                            </Link>
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+            )}
+          </section>
 
           {/* Timeline Chart */}
-          <div className="bg-slate-900 border border-slate-800 rounded-2xl p-6">
-            <h2 className="text-lg font-bold text-white mb-2">Mastery Trajectory Over Time</h2>
-            <p className="text-xs text-slate-400 mb-6">
-              Empirical progression of BKT mastery probability after consecutive quiz responses.
+          <section className="bg-surface border border-hairline rounded-lg p-6">
+            <h2 className="text-base font-semibold text-ink">Mastery Trajectory Over Time</h2>
+            <p className="text-xs text-ink-subtle mt-0.5 mb-5">
+              Sequential BKT mastery probability progression across recorded quiz attempts.
             </p>
 
             {progress.mastery_timeline.length === 0 ? (
-              <div className="text-center py-12 text-slate-500 text-sm">
-                No quiz responses recorded yet. Take a quiz to populate mastery progression trends.
+              <div className="py-12 text-center text-sm text-ink-subtle bg-paper rounded-md border border-hairline">
+                No quiz attempts recorded yet. Complete a practice quiz to chart your mastery progression.
               </div>
             ) : (
               <div className="h-64 w-full">
                 <ResponsiveContainer width="100%" height="100%">
                   <LineChart
                     data={progress.mastery_timeline.map((pt, i) => ({
-                      index: i + 1,
+                      attempt: i + 1,
                       mastery: Math.round(pt.mastery * 100),
-                      label: pt.topic_label,
+                      topic: pt.topic_label,
+                      outcome: pt.is_correct ? 'Correct' : 'Incorrect',
                     }))}
                   >
-                    <CartesianGrid strokeDasharray="3 3" stroke="#1e293b" />
-                    <XAxis dataKey="index" stroke="#64748b" tick={{ fontSize: 12 }} />
-                    <YAxis stroke="#64748b" domain={[0, 100]} tick={{ fontSize: 12 }} />
+                    <CartesianGrid strokeDasharray="3 3" stroke="#E4E1D8" />
+                    <XAxis
+                      dataKey="attempt"
+                      stroke="#71717A"
+                      tick={{ fontSize: 11 }}
+                      label={{ value: 'Attempt #', position: 'insideBottom', offset: -2, fontSize: 11, fill: '#71717A' }}
+                    />
+                    <YAxis stroke="#71717A" domain={[0, 100]} tick={{ fontSize: 11 }} unit="%" />
                     <Tooltip
-                      contentStyle={{ backgroundColor: '#0f172a', borderColor: '#334155', borderRadius: '8px' }}
-                      itemStyle={{ color: '#38bdf8' }}
+                      contentStyle={{
+                        backgroundColor: '#FFFFFF',
+                        borderColor: '#E4E1D8',
+                        borderRadius: '6px',
+                        fontSize: '12px',
+                        color: '#18181B',
+                      }}
+                      formatter={(value) => [`${value}%`, 'Mastery']}
+                      labelFormatter={(label, payload) => {
+                        const row = payload?.[0]?.payload;
+                        return row ? `Attempt #${label} · ${row.topic} (${row.outcome})` : `Attempt #${label}`;
+                      }}
                     />
                     <Line
                       type="monotone"
                       dataKey="mastery"
-                      stroke="#0284c7"
-                      strokeWidth={2.5}
-                      dot={{ fill: '#38bdf8', r: 4 }}
+                      stroke="#1E40AF"
+                      strokeWidth={2}
+                      dot={{ fill: '#1E40AF', r: 3.5 }}
+                      activeDot={{ r: 5 }}
                     />
                   </LineChart>
                 </ResponsiveContainer>
               </div>
             )}
-          </div>
+          </section>
         </>
       )}
     </div>

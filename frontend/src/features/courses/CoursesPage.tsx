@@ -1,6 +1,9 @@
-import React, { useEffect, useState } from 'react';
-import { api } from '../../lib/api';
+import React, { useEffect, useState, useCallback } from 'react';
+import { Link } from 'react-router-dom';
+import { api, getApiErrorMessage } from '../../lib/api';
+import { useCourses } from '../../context/CourseContext';
 import { Course, DocumentItem } from '../../types';
+import { BookReaderDrawer } from '../../components/BookReaderDrawer';
 import {
   FolderPlus,
   Upload,
@@ -9,264 +12,585 @@ import {
   Clock,
   AlertCircle,
   Trash2,
-  RefreshCw
+  RefreshCw,
+  Edit2,
+  Check,
+  X,
+  BookOpen,
+  ArrowRight,
 } from 'lucide-react';
 
 export const CoursesPage: React.FC = () => {
-  const [courses, setCourses] = useState<Course[]>([]);
-  const [selectedCourse, setSelectedCourse] = useState<Course | null>(null);
+  const { courses, activeCourse, setActiveCourseId, refreshCourses } = useCourses();
+
   const [documents, setDocuments] = useState<DocumentItem[]>([]);
-  const [loading, setLoading] = useState(false);
   const [newCourseName, setNewCourseName] = useState('');
   const [newCourseDesc, setNewCourseDesc] = useState('');
+  const [courseActionError, setCourseActionError] = useState<string | null>(null);
+
+  // Course edit & delete confirm
+  const [editingCourseId, setEditingCourseId] = useState<string | null>(null);
+  const [editCourseName, setEditCourseName] = useState('');
+  const [confirmDeleteCourseId, setConfirmDeleteCourseId] = useState<string | null>(null);
+
+  // Upload & polling state
   const [isUploading, setIsUploading] = useState(false);
+  const [uploadPct, setUploadPct] = useState(0);
+  const [uploadFilename, setUploadFilename] = useState<string | null>(null);
   const [uploadError, setUploadError] = useState<string | null>(null);
+  const [isDragging, setIsDragging] = useState(false);
+  const [confirmDeleteDocId, setConfirmDeleteDocId] = useState<string | null>(null);
 
-  useEffect(() => {
-    loadCourses();
-  }, []);
+  // Book reader drawer
+  const [readerDocId, setReaderDocId] = useState<string | null>(null);
 
-  const loadCourses = async () => {
+  const loadDocuments = useCallback(async (courseId: string) => {
     try {
-      setLoading(true);
-      const res = await api.get<Course[]>('/courses');
-      setCourses(res.data);
-      if (res.data.length > 0 && !selectedCourse) {
-        selectCourse(res.data[0]);
-      }
-    } catch (e) {
-      console.error(e);
-    } finally {
-      setLoading(false);
-    }
-  };
-
-  const selectCourse = async (course: Course) => {
-    setSelectedCourse(course);
-    try {
-      const res = await api.get<DocumentItem[]>(`/courses/${course.id}/documents`);
+      const res = await api.get<DocumentItem[]>(`/courses/${courseId}/documents`);
       setDocuments(res.data);
     } catch (e) {
       console.error(e);
     }
-  };
+  }, []);
+
+  useEffect(() => {
+    if (activeCourse?.id) {
+      loadDocuments(activeCourse.id);
+    } else {
+      setDocuments([]);
+    }
+  }, [activeCourse?.id, loadDocuments]);
+
+  // Auto-poll while any document is pending or processing
+  useEffect(() => {
+    if (!activeCourse?.id) return;
+    const busy = documents.some(
+      (d) => d.processing_status === 'pending' || d.processing_status === 'processing'
+    );
+    if (!busy) return;
+
+    const timer = setInterval(async () => {
+      try {
+        const res = await api.get<DocumentItem[]>(`/courses/${activeCourse.id}/documents`);
+        setDocuments(res.data);
+        const stillBusy = res.data.some(
+          (d) => d.processing_status === 'pending' || d.processing_status === 'processing'
+        );
+        if (!stillBusy) {
+          await refreshCourses(activeCourse.id);
+        }
+      } catch (e) {
+        console.error(e);
+      }
+    }, 1500);
+
+    return () => clearInterval(timer);
+  }, [activeCourse?.id, documents, refreshCourses]);
 
   const handleCreateCourse = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!newCourseName.trim()) return;
+    setCourseActionError(null);
     try {
       const res = await api.post<Course>('/courses', {
-        name: newCourseName,
-        description: newCourseDesc,
+        name: newCourseName.trim(),
+        description: newCourseDesc.trim() || undefined,
       });
       setNewCourseName('');
       setNewCourseDesc('');
-      setCourses([res.data, ...courses]);
-      selectCourse(res.data);
-    } catch (e) {
-      console.error(e);
+      await refreshCourses(res.data.id);
+    } catch (err) {
+      setCourseActionError(getApiErrorMessage(err, 'Failed to create course'));
     }
   };
 
-  const handleFileUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
-    if (!e.target.files || e.target.files.length === 0 || !selectedCourse) return;
-    const file = e.target.files[0];
+  const handleRenameCourse = async (courseId: string) => {
+    if (!editCourseName.trim()) return;
+    setCourseActionError(null);
+    try {
+      await api.patch<Course>(`/courses/${courseId}`, { name: editCourseName.trim() });
+      setEditingCourseId(null);
+      await refreshCourses(courseId);
+    } catch (err) {
+      setCourseActionError(getApiErrorMessage(err, 'Failed to rename course'));
+    }
+  };
+
+  const handleDeleteCourse = async (courseId: string) => {
+    try {
+      await api.delete(`/courses/${courseId}`);
+      setConfirmDeleteCourseId(null);
+      await refreshCourses();
+    } catch (err) {
+      setCourseActionError(getApiErrorMessage(err, 'Failed to delete course'));
+    }
+  };
+
+  const uploadFile = async (file: File) => {
+    if (!activeCourse) return;
     setUploadError(null);
     setIsUploading(true);
+    setUploadPct(0);
+    setUploadFilename(file.name);
 
     const formData = new FormData();
     formData.append('file', file);
 
     try {
-      await api.post(`/courses/${selectedCourse.id}/documents`, formData, {
+      await api.post(`/courses/${activeCourse.id}/documents`, formData, {
         headers: { 'Content-Type': 'multipart/form-data' },
+        onUploadProgress: (evt) => {
+          if (evt.total) {
+            setUploadPct(Math.round((evt.loaded / evt.total) * 100));
+          }
+        },
       });
-      // Refresh documents
-      selectCourse(selectedCourse);
-    } catch (err: any) {
-      setUploadError(err.response?.data?.detail?.message || 'File upload failed');
+      await loadDocuments(activeCourse.id);
+      await refreshCourses(activeCourse.id);
+    } catch (err) {
+      setUploadError(getApiErrorMessage(err, 'File upload failed'));
     } finally {
       setIsUploading(false);
-      e.target.value = '';
+      setUploadPct(0);
+      setUploadFilename(null);
+    }
+  };
+
+  const handleFileInput = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    if (!e.target.files || e.target.files.length === 0) return;
+    const file = e.target.files[0];
+    e.target.value = '';
+    await uploadFile(file);
+  };
+
+  const handleDrop = async (e: React.DragEvent<HTMLLabelElement>) => {
+    e.preventDefault();
+    setIsDragging(false);
+    const file = e.dataTransfer.files?.[0];
+    if (file) {
+      await uploadFile(file);
     }
   };
 
   const handleDeleteDocument = async (docId: string) => {
-    if (!confirm('Are you sure you want to delete this document?')) return;
+    if (!activeCourse) return;
     try {
       await api.delete(`/documents/${docId}`);
-      if (selectedCourse) selectCourse(selectedCourse);
-    } catch (e) {
-      console.error(e);
+      setConfirmDeleteDocId(null);
+      await loadDocuments(activeCourse.id);
+      await refreshCourses(activeCourse.id);
+    } catch (err) {
+      setUploadError(getApiErrorMessage(err, 'Failed to delete document'));
     }
   };
 
+  const handleReprocessDocument = async (docId: string) => {
+    if (!activeCourse) return;
+    setUploadError(null);
+    try {
+      await api.post(`/documents/${docId}/reprocess`);
+      await loadDocuments(activeCourse.id);
+    } catch (err) {
+      setUploadError(getApiErrorMessage(err, 'Failed to start reprocessing'));
+    }
+  };
+
+  const formatFileSize = (bytes: number) => {
+    if (bytes >= 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+    return `${(bytes / 1024).toFixed(1)} KB`;
+  };
+
+  const hasReadyDocs = documents.some((d) => d.processing_status === 'completed');
+
   return (
-    <div className="space-y-8">
-      <div>
-        <h1 className="text-2xl font-bold text-white">Course Management & Document Library</h1>
-        <p className="text-sm text-slate-400 mt-1">
-          Create courses and upload lecture notes (.pdf or .txt) for automatic extraction and indexing.
+    <div className="space-y-6">
+      <div className="pb-5 border-b border-hairline">
+        <p className="text-xs font-mono uppercase tracking-wider text-ink-subtle">Course Library</p>
+        <h1 className="font-serif text-3xl font-medium text-ink tracking-tight mt-1">
+          Books, Notes &amp; Document Indexing
+        </h1>
+        <p className="text-sm text-ink-muted mt-1">
+          Create courses and upload full PDF books or plain-text notes (up to 150 MB). Uploaded files are
+          extracted page-by-page, clustered into topics, and turned into practice quizzes automatically.
         </p>
       </div>
 
-      <div className="grid grid-cols-1 lg:grid-cols-3 gap-8">
-        {/* Left Column: Create & Select Courses */}
-        <div className="space-y-6">
-          <div className="bg-slate-900 border border-slate-800 p-5 rounded-2xl">
-            <h2 className="text-sm font-bold text-white uppercase tracking-wider mb-4 flex items-center">
-              <FolderPlus className="w-4 h-4 mr-2 text-sky-400" />
+      <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
+        {/* Left Column: Courses */}
+        <div className="lg:col-span-4 space-y-5">
+          <div className="bg-surface border border-hairline rounded-lg p-5">
+            <h2 className="text-xs font-semibold uppercase tracking-wider text-ink-subtle mb-3 flex items-center gap-1.5">
+              <FolderPlus className="w-3.5 h-3.5 text-cobalt-700" />
               New Course
             </h2>
-            <form onSubmit={handleCreateCourse} className="space-y-3">
+            {courseActionError && (
+              <div className="mb-3 p-2.5 bg-red-50 border border-red-200 rounded text-xs text-red-800">
+                {courseActionError}
+              </div>
+            )}
+            <form onSubmit={handleCreateCourse} className="space-y-2.5">
               <input
                 type="text"
-                placeholder="Course Name (e.g. Operating Systems)"
+                required
+                placeholder="Course name (e.g. Database Systems)"
                 value={newCourseName}
                 onChange={(e) => setNewCourseName(e.target.value)}
-                className="w-full px-3.5 py-2 bg-slate-950 border border-slate-700 rounded-xl text-white placeholder-slate-500 text-sm focus:border-sky-500 focus:outline-none"
+                className="w-full px-3 py-2 bg-paper border border-hairline rounded-md text-ink placeholder-ink-subtle text-sm focus:border-cobalt-600 focus:bg-surface focus:outline-none"
               />
               <textarea
-                placeholder="Optional description"
+                placeholder="Optional description or textbook title"
                 rows={2}
                 value={newCourseDesc}
                 onChange={(e) => setNewCourseDesc(e.target.value)}
-                className="w-full px-3.5 py-2 bg-slate-950 border border-slate-700 rounded-xl text-white placeholder-slate-500 text-sm focus:border-sky-500 focus:outline-none resize-none"
+                className="w-full px-3 py-2 bg-paper border border-hairline rounded-md text-ink placeholder-ink-subtle text-sm focus:border-cobalt-600 focus:bg-surface focus:outline-none resize-none"
               />
               <button
                 type="submit"
-                className="w-full py-2 bg-sky-600 hover:bg-sky-500 text-white font-medium text-sm rounded-xl transition"
+                className="w-full py-2 bg-cobalt-700 hover:bg-cobalt-800 text-white font-semibold text-sm rounded-md transition"
               >
                 Create Course
               </button>
             </form>
           </div>
 
-          <div className="bg-slate-900 border border-slate-800 p-5 rounded-2xl">
-            <h2 className="text-sm font-bold text-white uppercase tracking-wider mb-3">Your Courses</h2>
-            <div className="space-y-2">
-              {courses.map((c) => (
-                <div
-                  key={c.id}
-                  onClick={() => selectCourse(c)}
-                  className={`p-3 rounded-xl cursor-pointer transition flex items-center justify-between border ${
-                    selectedCourse?.id === c.id
-                      ? 'bg-sky-500/10 border-sky-500/40 text-white'
-                      : 'bg-slate-950/60 border-slate-800 text-slate-300 hover:border-slate-700'
-                  }`}
-                >
-                  <div className="truncate mr-2">
-                    <p className="text-sm font-semibold truncate">{c.name}</p>
-                    <p className="text-xs text-slate-500">
-                      {c.document_count} documents • {c.topic_count} topics
-                    </p>
-                  </div>
-                  {selectedCourse?.id === c.id && (
-                    <span className="w-2 h-2 rounded-full bg-sky-400 shrink-0" />
-                  )}
-                </div>
-              ))}
+          <div className="bg-surface border border-hairline rounded-lg overflow-hidden">
+            <div className="px-5 py-3 border-b border-hairline bg-rail/50 text-xs font-semibold uppercase tracking-wider text-ink-subtle">
+              Your Courses ({courses.length})
             </div>
+            {courses.length === 0 ? (
+              <div className="p-5 text-xs text-ink-subtle">No courses yet. Create one above.</div>
+            ) : (
+              <div className="divide-y divide-hairline">
+                {courses.map((c) => {
+                  const isSelected = activeCourse?.id === c.id;
+                  const isEditing = editingCourseId === c.id;
+                  const isConfirmDelete = confirmDeleteCourseId === c.id;
+
+                  return (
+                    <div
+                      key={c.id}
+                      onClick={() => {
+                        if (!isEditing) setActiveCourseId(c.id);
+                      }}
+                      className={`p-3.5 cursor-pointer transition ${
+                        isSelected ? 'bg-cobalt-50/70 border-l-2 border-l-cobalt-700' : 'hover:bg-paper'
+                      }`}
+                    >
+                      {isEditing ? (
+                        <div className="flex items-center gap-1.5" onClick={(e) => e.stopPropagation()}>
+                          <input
+                            type="text"
+                            value={editCourseName}
+                            onChange={(e) => setEditCourseName(e.target.value)}
+                            onKeyDown={(e) => {
+                              if (e.key === 'Enter') handleRenameCourse(c.id);
+                              if (e.key === 'Escape') setEditingCourseId(null);
+                            }}
+                            autoFocus
+                            className="flex-1 px-2 py-1 text-sm border border-cobalt-600 rounded bg-surface focus:outline-none"
+                          />
+                          <button
+                            type="button"
+                            onClick={() => handleRenameCourse(c.id)}
+                            className="p-1 text-emerald-700 hover:bg-emerald-50 rounded"
+                            title="Save"
+                          >
+                            <Check className="w-4 h-4" />
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setEditingCourseId(null)}
+                            className="p-1 text-ink-subtle hover:bg-rail rounded"
+                            title="Cancel"
+                          >
+                            <X className="w-4 h-4" />
+                          </button>
+                        </div>
+                      ) : (
+                        <div className="flex items-start justify-between gap-2">
+                          <div className="min-w-0">
+                            <p className="text-sm font-semibold text-ink truncate">{c.name}</p>
+                            <p className="text-[11px] font-mono text-ink-subtle mt-0.5">
+                              {c.document_count} files · {c.topic_count} topics · {c.question_count ?? 0} questions
+                            </p>
+                          </div>
+                          <div className="flex items-center gap-1 shrink-0" onClick={(e) => e.stopPropagation()}>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setEditingCourseId(c.id);
+                                setEditCourseName(c.name);
+                              }}
+                              className="p-1 text-ink-subtle hover:text-ink rounded"
+                              title="Rename course"
+                            >
+                              <Edit2 className="w-3.5 h-3.5" />
+                            </button>
+                            {isConfirmDelete ? (
+                              <div className="flex items-center gap-1 text-[11px]">
+                                <button
+                                  type="button"
+                                  onClick={() => handleDeleteCourse(c.id)}
+                                  className="px-1.5 py-0.5 bg-red-700 text-white rounded font-medium"
+                                >
+                                  Delete
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => setConfirmDeleteCourseId(null)}
+                                  className="px-1.5 py-0.5 border border-hairline rounded text-ink-muted"
+                                >
+                                  No
+                                </button>
+                              </div>
+                            ) : (
+                              <button
+                                type="button"
+                                onClick={() => setConfirmDeleteCourseId(c.id)}
+                                className="p-1 text-ink-subtle hover:text-red-700 rounded"
+                                title="Delete course"
+                              >
+                                <Trash2 className="w-3.5 h-3.5" />
+                              </button>
+                            )}
+                          </div>
+                        </div>
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
+            )}
           </div>
         </div>
 
-        {/* Right Column: Uploads & Document List */}
-        <div className="lg:col-span-2 space-y-6">
-          {selectedCourse && (
-            <div className="bg-slate-900 border border-slate-800 p-6 rounded-2xl">
-              <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4 mb-6 pb-6 border-b border-slate-800">
+        {/* Right Column: Upload & Document List */}
+        <div className="lg:col-span-8">
+          {!activeCourse ? (
+            <div className="bg-surface border border-hairline rounded-lg p-12 text-center text-sm text-ink-subtle">
+              Select or create a course on the left to upload books and lecture materials.
+            </div>
+          ) : (
+            <div className="bg-surface border border-hairline rounded-lg p-6 space-y-6">
+              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pb-4 border-b border-hairline">
                 <div>
-                  <h2 className="text-lg font-bold text-white">{selectedCourse.name}</h2>
-                  <p className="text-xs text-slate-400 mt-0.5">{selectedCourse.description || 'No description provided'}</p>
+                  <h2 className="font-serif text-xl font-medium text-ink">{activeCourse.name}</h2>
+                  <p className="text-xs text-ink-subtle mt-0.5">
+                    {activeCourse.description || 'Upload PDF textbooks or plain-text notes below.'}
+                  </p>
                 </div>
 
-                <div>
-                  <label className="cursor-pointer inline-flex items-center px-4 py-2 bg-sky-600 hover:bg-sky-500 text-white text-sm font-semibold rounded-xl shadow-lg shadow-sky-600/30 transition">
-                    <Upload className="w-4 h-4 mr-2" />
-                    {isUploading ? 'Uploading & Processing...' : 'Upload Study Notes'}
-                    <input
-                      type="file"
-                      accept=".pdf,.txt"
-                      onChange={handleFileUpload}
-                      disabled={isUploading}
-                      className="hidden"
-                    />
-                  </label>
-                </div>
+                {hasReadyDocs && (
+                  <div className="flex items-center gap-2 shrink-0">
+                    <Link
+                      to="/topics"
+                      className="px-3 py-1.5 text-xs font-medium border border-hairline rounded-md hover:bg-paper text-ink"
+                    >
+                      Explore Topics
+                    </Link>
+                    <Link
+                      to="/quiz"
+                      className="inline-flex items-center gap-1 px-3 py-1.5 text-xs font-semibold bg-cobalt-700 hover:bg-cobalt-800 text-white rounded-md"
+                    >
+                      Take Quiz <ArrowRight className="w-3.5 h-3.5" />
+                    </Link>
+                  </div>
+                )}
               </div>
 
+              {/* Dropzone */}
+              <label
+                onDragOver={(e) => {
+                  e.preventDefault();
+                  setIsDragging(true);
+                }}
+                onDragLeave={() => setIsDragging(false)}
+                onDrop={handleDrop}
+                className={`block border-2 border-dashed rounded-lg p-7 text-center cursor-pointer transition ${
+                  isDragging
+                    ? 'border-cobalt-600 bg-cobalt-50/50'
+                    : 'border-hairline bg-paper/60 hover:border-cobalt-600/60 hover:bg-paper'
+                } ${isUploading ? 'pointer-events-none opacity-75' : ''}`}
+              >
+                <Upload className="w-6 h-6 text-cobalt-700 mx-auto mb-2.5" />
+                {isUploading ? (
+                  <div className="max-w-sm mx-auto space-y-2">
+                    <p className="text-sm font-medium text-ink">
+                      Uploading {uploadFilename} ({uploadPct}%)
+                    </p>
+                    <div className="w-full h-2 bg-rail rounded-full overflow-hidden">
+                      <div
+                        className="h-full bg-cobalt-700 transition-all duration-150"
+                        style={{ width: `${uploadPct}%` }}
+                      />
+                    </div>
+                  </div>
+                ) : (
+                  <>
+                    <p className="text-sm font-medium text-ink">
+                      Drop a full PDF book or study notes here, or click to browse
+                    </p>
+                    <p className="text-xs text-ink-subtle mt-1">
+                      Supports selectable-text <span className="font-mono">.pdf</span> and{' '}
+                      <span className="font-mono">.txt</span> files up to 150 MB
+                    </p>
+                  </>
+                )}
+                <input
+                  type="file"
+                  accept=".pdf,.txt"
+                  onChange={handleFileInput}
+                  disabled={isUploading}
+                  className="hidden"
+                />
+              </label>
+
               {uploadError && (
-                <div className="mb-4 p-3 bg-rose-500/10 border border-rose-500/20 rounded-xl text-rose-400 text-xs flex items-center">
-                  <AlertCircle className="w-4 h-4 mr-2 shrink-0" />
-                  {uploadError}
+                <div className="p-3 bg-red-50 border border-red-200 rounded-md text-red-800 text-xs flex items-start gap-2">
+                  <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
+                  <span>{uploadError}</span>
                 </div>
               )}
 
-              {/* Documents List */}
+              {/* Documents Shelf */}
               <div className="space-y-3">
-                <h3 className="text-xs font-semibold text-slate-400 uppercase tracking-wider mb-2">
-                  Uploaded Course Documents ({documents.length})
+                <h3 className="text-xs font-semibold uppercase tracking-wider text-ink-subtle">
+                  Course Documents ({documents.length})
                 </h3>
 
                 {documents.length === 0 ? (
-                  <div className="text-center py-12 text-slate-500 text-sm">
-                    No documents uploaded yet. Upload a PDF or TXT lecture note above.
+                  <div className="py-10 text-center border border-hairline rounded-md bg-paper/50 text-sm text-ink-subtle">
+                    No files uploaded to this course yet.
                   </div>
                 ) : (
-                  documents.map((doc) => (
-                    <div
-                      key={doc.id}
-                      className="p-4 bg-slate-950/60 border border-slate-800/80 rounded-xl flex items-center justify-between gap-4"
-                    >
-                      <div className="flex items-center min-w-0">
-                        <div className="p-2.5 bg-slate-800 rounded-lg text-sky-400 mr-3 shrink-0">
-                          <FileText className="w-5 h-5" />
-                        </div>
-                        <div className="min-w-0">
-                          <p className="text-sm font-semibold text-white truncate">{doc.original_filename}</p>
-                          <div className="flex items-center gap-3 text-xs text-slate-400 mt-0.5">
-                            <span className="uppercase text-[10px] font-bold px-1.5 py-0.5 bg-slate-800 rounded text-slate-300">
-                              {doc.file_type}
-                            </span>
-                            <span>{(doc.file_size_bytes / 1024).toFixed(1)} KB</span>
-                            <span>{doc.chunk_count} chunks indexed</span>
+                  <div className="divide-y divide-hairline border border-hairline rounded-lg overflow-hidden">
+                    {documents.map((doc) => (
+                      <div key={doc.id} className="p-4 bg-surface space-y-2.5">
+                        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                          <div className="flex items-start gap-3 min-w-0">
+                            <div className="p-2 bg-paper border border-hairline rounded-md text-cobalt-700 shrink-0">
+                              <FileText className="w-4 h-4" />
+                            </div>
+                            <div className="min-w-0">
+                              <p className="text-sm font-semibold text-ink truncate">
+                                {doc.original_filename}
+                              </p>
+                              <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1 text-xs text-ink-subtle font-mono mt-0.5">
+                                <span className="uppercase text-[10px] px-1.5 py-0.5 bg-rail rounded text-ink-muted font-semibold">
+                                  {doc.file_type}
+                                </span>
+                                <span>{formatFileSize(doc.file_size_bytes)}</span>
+                                {doc.total_pages && <span>· {doc.total_pages} pages</span>}
+                                <span>· {doc.chunk_count} passages</span>
+                                {doc.toc && doc.toc.length > 0 && (
+                                  <span>· {doc.toc.length} outline sections</span>
+                                )}
+                              </div>
+                            </div>
+                          </div>
+
+                          <div className="flex items-center gap-2 shrink-0 flex-wrap">
+                            {doc.processing_status === 'completed' && (
+                              <>
+                                <span className="inline-flex items-center gap-1 text-xs font-medium text-emerald-800 bg-emerald-50 border border-emerald-200 px-2.5 py-1 rounded-full">
+                                  <CheckCircle2 className="w-3.5 h-3.5" /> Ready
+                                </span>
+                                <button
+                                  type="button"
+                                  onClick={() => setReaderDocId(doc.id)}
+                                  className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium border border-hairline bg-paper hover:bg-rail text-ink rounded-md transition"
+                                >
+                                  <BookOpen className="w-3.5 h-3.5 text-cobalt-700" />
+                                  Read
+                                </button>
+                              </>
+                            )}
+                            {(doc.processing_status === 'pending' || doc.processing_status === 'processing') && (
+                              <span className="inline-flex items-center gap-1 text-xs font-medium text-amber-800 bg-amber-50 border border-amber-200 px-2.5 py-1 rounded-full">
+                                <Clock className="w-3.5 h-3.5 animate-spin" /> Indexing
+                              </span>
+                            )}
+                            {doc.processing_status === 'failed' && (
+                              <span className="inline-flex items-center gap-1 text-xs font-medium text-red-800 bg-red-50 border border-red-200 px-2.5 py-1 rounded-full">
+                                <AlertCircle className="w-3.5 h-3.5" /> Failed
+                              </span>
+                            )}
+
+                            <button
+                              type="button"
+                              onClick={() => handleReprocessDocument(doc.id)}
+                              disabled={doc.processing_status === 'processing'}
+                              className="p-1.5 text-ink-subtle hover:text-ink hover:bg-paper rounded transition disabled:opacity-40"
+                              title="Reprocess document"
+                            >
+                              <RefreshCw className="w-4 h-4" />
+                            </button>
+
+                            {confirmDeleteDocId === doc.id ? (
+                              <div className="flex items-center gap-1 text-xs">
+                                <button
+                                  type="button"
+                                  onClick={() => handleDeleteDocument(doc.id)}
+                                  className="px-2 py-1 bg-red-700 text-white rounded font-medium"
+                                >
+                                  Confirm
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => setConfirmDeleteDocId(null)}
+                                  className="px-2 py-1 border border-hairline rounded text-ink-muted"
+                                >
+                                  Cancel
+                                </button>
+                              </div>
+                            ) : (
+                              <button
+                                type="button"
+                                onClick={() => setConfirmDeleteDocId(doc.id)}
+                                className="p-1.5 text-ink-subtle hover:text-red-700 hover:bg-paper rounded transition"
+                                title="Delete document"
+                              >
+                                <Trash2 className="w-4 h-4" />
+                              </button>
+                            )}
                           </div>
                         </div>
-                      </div>
 
-                      <div className="flex items-center gap-3 shrink-0">
-                        {doc.processing_status === 'completed' && (
-                          <span className="inline-flex items-center text-xs font-medium text-emerald-400 bg-emerald-500/10 border border-emerald-500/20 px-2.5 py-1 rounded-full">
-                            <CheckCircle2 className="w-3.5 h-3.5 mr-1" /> Ready
-                          </span>
-                        )}
-                        {doc.processing_status === 'processing' && (
-                          <span className="inline-flex items-center text-xs font-medium text-amber-400 bg-amber-500/10 border border-amber-500/20 px-2.5 py-1 rounded-full">
-                            <Clock className="w-3.5 h-3.5 mr-1 animate-spin" /> Processing
-                          </span>
-                        )}
-                        {doc.processing_status === 'failed' && (
-                          <span className="inline-flex items-center text-xs font-medium text-rose-400 bg-rose-500/10 border border-rose-500/20 px-2.5 py-1 rounded-full">
-                            <AlertCircle className="w-3.5 h-3.5 mr-1" /> Failed
-                          </span>
+                        {(doc.processing_status === 'pending' || doc.processing_status === 'processing') && (
+                          <div className="space-y-1 pt-1">
+                            <div className="flex items-center justify-between text-xs text-ink-muted">
+                              <span>{doc.processing_stage || 'Processing document...'}</span>
+                              <span className="font-mono">{doc.progress_pct}%</span>
+                            </div>
+                            <div className="w-full h-1.5 bg-rail rounded-full overflow-hidden">
+                              <div
+                                className="h-full bg-cobalt-700 transition-all duration-300"
+                                style={{ width: `${Math.max(5, doc.progress_pct)}%` }}
+                              />
+                            </div>
+                          </div>
                         )}
 
-                        <button
-                          onClick={() => handleDeleteDocument(doc.id)}
-                          className="p-2 text-slate-500 hover:text-rose-400 hover:bg-slate-800 rounded-lg transition"
-                          title="Delete document"
-                        >
-                          <Trash2 className="w-4 h-4" />
-                        </button>
+                        {doc.processing_status === 'failed' && doc.error_message && (
+                          <div className="p-2.5 bg-red-50 border border-red-200 rounded text-xs text-red-800">
+                            {doc.error_message}
+                          </div>
+                        )}
                       </div>
-                    </div>
-                  ))
+                    ))}
+                  </div>
                 )}
               </div>
             </div>
           )}
         </div>
       </div>
+
+      <BookReaderDrawer
+        documentId={readerDocId}
+        initialPage={1}
+        onClose={() => setReaderDocId(null)}
+      />
     </div>
   );
 };

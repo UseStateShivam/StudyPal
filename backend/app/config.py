@@ -29,7 +29,7 @@ class Settings(BaseSettings):
     # Storage paths
     BASE_DIR: Path = Path(__file__).resolve().parent.parent.parent
     UPLOAD_DIR: str = "./data/uploads"
-    MAX_UPLOAD_SIZE_BYTES: int = 25 * 1024 * 1024  # 25 MB
+    MAX_UPLOAD_SIZE_BYTES: int = 150 * 1024 * 1024  # 150 MB (supports full book PDFs)
     ALLOWED_EXTENSIONS: List[str] = ["pdf", "txt"]
 
     # Ingestion & Chunking
@@ -49,6 +49,7 @@ class Settings(BaseSettings):
     # Topic Discovery (K-Means)
     MIN_CHUNKS_FOR_CLUSTERING: int = 4
     DEFAULT_N_CLUSTERS: int = 3
+    MAX_BOOK_CLUSTERS: int = 12
     CLUSTERING_RANDOM_STATE: int = 42
 
     # Learner Engine - Bayesian Knowledge Tracing (BKT)
@@ -71,6 +72,15 @@ class Settings(BaseSettings):
         "http://127.0.0.1:5173",
         "http://localhost:3000",
     ]
+
+    def get_database_url(self) -> str:
+        """Resolve relative sqlite:///./ paths against BASE_DIR so CWD changes do not split DB files."""
+        url = self.DATABASE_URL
+        if url.startswith("sqlite:///./"):
+            rel_name = url[len("sqlite:///./"):]
+            abs_path = (self.BASE_DIR / rel_name).resolve()
+            return f"sqlite:///{abs_path.as_posix()}"
+        return url
 
     def get_upload_path(self) -> Path:
         p = Path(self.UPLOAD_DIR)

@@ -1,6 +1,7 @@
 import React from 'react';
 import { BrowserRouter, Routes, Route, Navigate } from 'react-router-dom';
 import { Layout } from './components/Layout';
+import { CourseProvider } from './context/CourseContext';
 import { AuthPage } from './features/auth/AuthPage';
 import { DashboardPage } from './features/dashboard/DashboardPage';
 import { CoursesPage } from './features/courses/CoursesPage';
@@ -15,7 +16,11 @@ const ProtectedRoute: React.FC<{ children: React.ReactNode }> = ({ children }) =
   if (!token) {
     return <Navigate to="/login" replace />;
   }
-  return <Layout>{children}</Layout>;
+  return (
+    <CourseProvider>
+      <Layout>{children}</Layout>
+    </CourseProvider>
+  );
 };
 
 export const App: React.FC = () => {

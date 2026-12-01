@@ -1,156 +1,186 @@
 import React, { useEffect, useState } from 'react';
 import { Link } from 'react-router-dom';
 import { api } from '../../lib/api';
-import { Course, RecommendationResponse } from '../../types';
-import { Sparkles, BookOpen, HelpCircle, CheckCircle, ArrowRight, Info } from 'lucide-react';
+import { useCourses } from '../../context/CourseContext';
+import { RecommendationResponse } from '../../types';
+import { BookReaderDrawer } from '../../components/BookReaderDrawer';
+import { BookOpen, HelpCircle, Info, CheckCircle2 } from 'lucide-react';
 
 export const RecommendationsPage: React.FC = () => {
-  const [courses, setCourses] = useState<Course[]>([]);
-  const [selectedCourse, setSelectedCourse] = useState<Course | null>(null);
+  const { activeCourse } = useCourses();
   const [data, setData] = useState<RecommendationResponse | null>(null);
   const [loading, setLoading] = useState(false);
 
+  const [readerDocId, setReaderDocId] = useState<string | null>(null);
+  const [readerPage, setReaderPage] = useState<number | undefined>(undefined);
+  const [readerSnippet, setReaderSnippet] = useState<string | undefined>(undefined);
+
   useEffect(() => {
-    loadCourses();
-  }, []);
-
-  const loadCourses = async () => {
-    try {
-      setLoading(true);
-      const res = await api.get<Course[]>('/courses');
-      setCourses(res.data);
-      if (res.data.length > 0) {
-        selectCourse(res.data[0]);
-      }
-    } catch (e) {
-      console.error(e);
-    } finally {
-      setLoading(false);
+    if (!activeCourse?.id) {
+      setData(null);
+      return;
     }
-  };
-
-  const selectCourse = async (course: Course) => {
-    setSelectedCourse(course);
-    try {
-      const res = await api.get<RecommendationResponse>(`/courses/${course.id}/recommendations`);
-      setData(res.data);
-    } catch (e) {
-      console.error(e);
-    }
-  };
+    setLoading(true);
+    api
+      .get<RecommendationResponse>(`/courses/${activeCourse.id}/recommendations`)
+      .then((res) => setData(res.data))
+      .catch(console.error)
+      .finally(() => setLoading(false));
+  }, [activeCourse?.id]);
 
   return (
-    <div className="space-y-8">
-      <div>
-        <h1 className="text-2xl font-bold text-white">Intelligent Study Recommendation Plan</h1>
-        <p className="text-sm text-slate-400 mt-1">
-          Ranked revision topics fusing BKT mastery, weakness classifier predictions, and time since practice.
+    <div className="space-y-6">
+      <div className="pb-5 border-b border-hairline">
+        <p className="text-xs font-mono uppercase tracking-wider text-ink-subtle">Revision Plan</p>
+        <h1 className="font-serif text-3xl font-medium text-ink tracking-tight mt-1">
+          Prioritized Topics &amp; Supporting Book Passages
+        </h1>
+        <p className="text-sm text-ink-muted mt-1">
+          Topics are ranked using BKT mastery gap, predicted error likelihood, and practice recency,
+          with direct citations to your uploaded material.
         </p>
       </div>
 
-      {data && (
+      {loading ? (
+        <div className="py-16 text-center text-sm text-ink-subtle">Computing revision priorities...</div>
+      ) : !data || data.recommendations.length === 0 ? (
+        <div className="bg-surface border border-hairline rounded-lg p-10 text-center space-y-3">
+          <p className="text-sm font-medium text-ink">No revision plan available yet</p>
+          <p className="text-xs text-ink-subtle">
+            Upload a book or lecture notes in the Library to discover topics and build a study plan.
+          </p>
+          <Link
+            to="/courses"
+            className="inline-flex items-center px-3.5 py-2 bg-cobalt-700 text-white text-xs font-semibold rounded-md hover:bg-cobalt-800"
+          >
+            Go to Library
+          </Link>
+        </div>
+      ) : (
         <>
-          {/* Mode Badge */}
-          <div className="flex items-center justify-between p-4 bg-slate-900 border border-slate-800 rounded-2xl">
-            <div className="flex items-center gap-3">
-              <span className="p-2 bg-sky-500/10 rounded-lg text-sky-400">
-                <Sparkles className="w-5 h-5" />
-              </span>
-              <div>
-                <div className="text-xs font-semibold text-slate-400 uppercase tracking-wider">
-                  Recommender Status
-                </div>
-                <div className="text-sm font-bold text-white capitalize">
-                  {data.recommendation_mode} Recommendation Engine
-                </div>
-              </div>
+          {/* Mode Status Strip */}
+          <div className="bg-surface border border-hairline rounded-lg px-5 py-3.5 flex flex-wrap items-center justify-between gap-3">
+            <div className="text-xs text-ink-muted">
+              <strong className="text-ink font-semibold capitalize">{data.recommendation_mode}</strong>{' '}
+              ranking active
+              {data.weakness_model_status?.startsWith('trained_') && (
+                <span className="ml-2 font-mono text-ink-subtle">
+                  · Classifier: {data.weakness_model_status.replace('trained_', '')}
+                </span>
+              )}
             </div>
 
             {data.is_cold_start ? (
-              <span className="text-xs bg-amber-500/10 border border-amber-500/20 text-amber-300 px-3 py-1 rounded-full flex items-center">
-                <Info className="w-3.5 h-3.5 mr-1.5" />
-                Cold-Start (Take quizzes to unlock personalized predictions)
+              <span className="inline-flex items-center gap-1.5 text-xs font-medium text-amber-800 bg-amber-50 border border-amber-200 px-3 py-1 rounded-full">
+                <Info className="w-3.5 h-3.5" />
+                Cold-start: complete a quiz to personalize priorities
               </span>
             ) : (
-              <span className="text-xs bg-emerald-500/10 border border-emerald-500/20 text-emerald-300 px-3 py-1 rounded-full flex items-center">
-                <CheckCircle className="w-3.5 h-3.5 mr-1.5" />
-                Personalised to your quiz history
+              <span className="inline-flex items-center gap-1.5 text-xs font-medium text-emerald-800 bg-emerald-50 border border-emerald-200 px-3 py-1 rounded-full">
+                <CheckCircle2 className="w-3.5 h-3.5" />
+                Personalized from your quiz history
               </span>
             )}
           </div>
 
-          {/* Recommendations List */}
-          <div className="space-y-6">
+          {/* Ranked Topic List */}
+          <div className="space-y-4">
             {data.recommendations.map((item) => (
-              <div
+              <article
                 key={item.topic_id}
-                className="bg-slate-900 border border-slate-800 p-6 md:p-8 rounded-2xl shadow-xl space-y-5"
+                className="bg-surface border border-hairline rounded-lg p-6 space-y-4"
               >
-                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 pb-4 border-b border-slate-800">
-                  <div className="flex items-center gap-3">
-                    <span className="w-8 h-8 rounded-xl bg-sky-500/10 border border-sky-500/30 text-sky-400 font-extrabold text-sm flex items-center justify-center shrink-0">
+                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 pb-4 border-b border-hairline">
+                  <div className="flex items-start gap-3">
+                    <span className="w-7 h-7 rounded-md bg-cobalt-50 border border-cobalt-100 text-cobalt-700 font-mono font-semibold text-xs flex items-center justify-center shrink-0 mt-0.5">
                       #{item.priority_rank}
                     </span>
                     <div>
-                      <h2 className="text-lg font-bold text-white">{item.topic_label}</h2>
-                      <p className="text-xs text-sky-400 font-medium mt-0.5">{item.primary_reason}</p>
+                      <h2 className="font-serif text-xl font-medium text-ink">{item.topic_label}</h2>
+                      <p className="text-xs text-ink-muted mt-0.5">{item.primary_reason}</p>
                     </div>
                   </div>
 
                   <div className="flex items-center gap-4 shrink-0">
                     <div className="text-right">
-                      <div className="text-[10px] text-slate-500 uppercase font-semibold">Priority Score</div>
-                      <div className="text-sm font-mono font-bold text-amber-400">{item.revision_score}</div>
+                      <div className="text-[10px] uppercase tracking-wider text-ink-subtle">Priority</div>
+                      <div className="font-mono text-sm font-semibold text-amber-700 tabular-nums">
+                        {item.revision_score.toFixed(2)}
+                      </div>
                     </div>
                     <div className="text-right">
-                      <div className="text-[10px] text-slate-500 uppercase font-semibold">BKT Mastery</div>
-                      <div className="text-sm font-mono font-bold text-sky-400">
+                      <div className="text-[10px] uppercase tracking-wider text-ink-subtle">Mastery</div>
+                      <div className="font-mono text-sm font-semibold text-cobalt-700 tabular-nums">
                         {(item.mastery_probability * 100).toFixed(0)}%
                       </div>
                     </div>
                     <Link
-                      to="/quiz"
-                      className="inline-flex items-center px-4 py-2 bg-sky-600 hover:bg-sky-500 text-white text-xs font-semibold rounded-xl shadow-lg shadow-sky-600/30 transition"
+                      to={`/quiz?topicId=${item.topic_id}`}
+                      className="inline-flex items-center gap-1.5 px-3.5 py-2 bg-cobalt-700 hover:bg-cobalt-800 text-white text-xs font-semibold rounded-md transition"
                     >
-                      <HelpCircle className="w-3.5 h-3.5 mr-1.5" />
+                      <HelpCircle className="w-3.5 h-3.5" />
                       Quiz Topic
                     </Link>
                   </div>
                 </div>
 
-                {/* Grounded Note Passages */}
-                <div>
-                  <h3 className="text-xs font-semibold text-slate-400 uppercase tracking-wider mb-2.5 flex items-center">
-                    <BookOpen className="w-3.5 h-3.5 mr-1.5 text-sky-400" />
-                    Review Relevant Material from Notes:
-                  </h3>
+                {item.suggested_passages.length > 0 && (
                   <div className="space-y-2">
-                    {item.suggested_passages.map((p, idx) => (
-                      <div
-                        key={p.chunk_id || idx}
-                        className="p-3.5 bg-slate-950/60 border border-slate-800/80 rounded-xl text-xs text-slate-300 leading-relaxed font-serif"
-                      >
-                        <div className="text-[11px] font-sans font-semibold text-sky-400 mb-1">
-                          Source: {p.document_title}
+                    <div className="text-[11px] font-semibold uppercase tracking-wider text-ink-subtle flex items-center gap-1.5">
+                      <BookOpen className="w-3.5 h-3.5 text-cobalt-700" />
+                      Suggested Passages to Review
+                    </div>
+                    <div className="grid grid-cols-1 gap-2.5">
+                      {item.suggested_passages.map((p, idx) => (
+                        <div
+                          key={p.chunk_id || idx}
+                          className="p-3.5 bg-paper border border-hairline rounded-md space-y-1.5"
+                        >
+                          <div className="flex items-center justify-between text-[11px] font-mono text-ink-subtle">
+                            <span>
+                              {p.document_title}
+                              {p.page_number ? ` · Page ${p.page_number}` : ''}
+                            </span>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setReaderDocId(p.document_id);
+                                setReaderPage(p.page_number);
+                                setReaderSnippet(p.passage);
+                              }}
+                              className="text-cobalt-700 hover:underline font-sans font-medium"
+                            >
+                              Open in reader
+                            </button>
+                          </div>
+                          <p className="font-serif text-[15px] leading-relaxed text-ink">
+                            "{p.passage}"
+                          </p>
                         </div>
-                        "{p.passage}"
-                      </div>
-                    ))}
+                      ))}
+                    </div>
                   </div>
-                </div>
+                )}
 
-                {/* Score Breakdown Transparency */}
-                <div className="pt-2 flex flex-wrap gap-4 text-[11px] text-slate-500 border-t border-slate-800/60">
-                  <span>Score breakdown:</span>
-                  <span>Mastery component: <strong className="text-slate-400">{item.contributing_scores.mastery_weight_contrib}</strong></span>
-                  <span>Weakness component: <strong className="text-slate-400">{item.contributing_scores.weakness_weight_contrib}</strong></span>
-                  <span>Recency factor: <strong className="text-slate-400">{item.contributing_scores.recency_weight_contrib}</strong></span>
+                <div className="pt-2 border-t border-hairline flex flex-wrap gap-x-5 gap-y-1 text-[11px] font-mono text-ink-subtle">
+                  <span>Weight breakdown:</span>
+                  <span>Mastery gap: {item.contributing_scores.mastery_weight_contrib}</span>
+                  <span>Weakness: {item.contributing_scores.weakness_weight_contrib}</span>
+                  <span>Recency: {item.contributing_scores.recency_weight_contrib}</span>
                 </div>
-              </div>
+              </article>
             ))}
           </div>
         </>
       )}
+
+      <BookReaderDrawer
+        key={`${readerDocId || 'none'}-${readerPage || 0}`}
+        documentId={readerDocId}
+        initialPage={readerPage}
+        highlightSnippet={readerSnippet}
+        onClose={() => setReaderDocId(null)}
+      />
     </div>
   );
 };

@@ -102,6 +102,7 @@ class WeaknessPredictor:
         y: np.ndarray,
         test_size: float = 0.2,
         random_state: int = 42,
+        persist: bool = True,
     ) -> Dict[str, Any]:
         """
         Fit baseline, logistic regression, and random forest models.
@@ -158,10 +159,11 @@ class WeaknessPredictor:
         self.is_fitted = True
         self.metrics = results
 
-        # Persist model
-        save_path = self.model_dir / "weakness_classifier.joblib"
-        joblib.dump({"model": self.model, "type": self.model_type, "metrics": self.metrics}, save_path)
-        logger.info(f"Fitted weakness classifier [{self.model_type}] saved to {save_path}")
+        # Persist model when explicitly requested (offline evaluation)
+        if persist:
+            save_path = self.model_dir / "weakness_classifier.joblib"
+            joblib.dump({"model": self.model, "type": self.model_type, "metrics": self.metrics}, save_path)
+            logger.info(f"Fitted weakness classifier [{self.model_type}] saved to {save_path}")
 
         return {
             "status": "success",
@@ -169,6 +171,52 @@ class WeaknessPredictor:
             "metrics": self.metrics,
             "n_samples": n_samples,
         }
+
+    def fit_from_real_attempts(self, attempts: List[Dict[str, Any]]) -> str:
+        """
+        Train an ephemeral leak-free classifier on real student QuizAttempt rows
+        once >= MIN_SAMPLES_FOR_TRAINING samples exist across both classes.
+        Returns status string without ever using synthetic data.
+        """
+        if len(attempts) < settings.MIN_SAMPLES_FOR_TRAINING:
+            self.is_fitted = False
+            self.model = None
+            return "fallback_insufficient_training_history"
+
+        # Group attempts chronologically per topic so features strictly reflect prior history
+        by_topic: Dict[str, List[Dict[str, Any]]] = {}
+        X_rows: List[List[float]] = []
+        y_rows: List[int] = []
+
+        for att in attempts:
+            t_id = att["topic_id"]
+            prior_history = by_topic.get(t_id, [])
+            prior_mastery = att.get("prior_mastery", settings.BKT_P_L0)
+            feats = extract_attempt_features(
+                prior_history,
+                current_attempt_time=att.get("attempted_at_ts"),
+                current_mastery=prior_mastery,
+            )
+            X_rows.append([feats[k] for k in FEATURE_NAMES])
+            y_rows.append(0 if att["is_correct"] else 1)
+            by_topic.setdefault(t_id, []).append({
+                "is_correct": att["is_correct"],
+                "attempted_at_ts": att.get("attempted_at_ts", 0.0),
+            })
+
+        y_arr = np.asarray(y_rows, dtype=int)
+        if len(np.unique(y_arr)) < 2:
+            self.is_fitted = False
+            self.model = None
+            return "fallback_single_class_history"
+
+        X_arr = np.asarray(X_rows, dtype=float)
+        res = self.fit_and_compare(X_arr, y_arr, persist=False)
+        if res.get("status") == "success":
+            return f"trained_{self.model_type}"
+        self.is_fitted = False
+        self.model = None
+        return "fallback_insufficient_training_history"
 
     def predict_weakness_prob(self, feature_dict: Dict[str, float]) -> Tuple[Optional[float], str]:
         """

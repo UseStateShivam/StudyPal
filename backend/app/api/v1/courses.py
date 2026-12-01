@@ -4,12 +4,34 @@ from typing import List
 from fastapi import APIRouter, Depends, status
 from sqlalchemy.orm import Session
 from app.db.session import get_db
-from app.db.models import Course, User, Document, Topic
+from app.db.models import Course, User, Document, Topic, DocumentChunk, QuizQuestion
 from app.schemas import CourseCreate, CourseUpdate, CourseOut
 from app.dependencies import get_current_user, get_user_course
-from app.core.exceptions import EntityNotFoundException
+from app.ml.content.retrieval import retrieval_engine
 
 router = APIRouter(prefix="/courses", tags=["Courses"])
+
+
+def _build_course_out(course: Course, db: Session) -> CourseOut:
+    doc_count = db.query(Document).filter(Document.course_id == course.id).count()
+    topic_count = db.query(Topic).filter(Topic.course_id == course.id).count()
+    chunk_count = db.query(DocumentChunk).filter(DocumentChunk.course_id == course.id).count()
+    question_count = db.query(QuizQuestion).filter(
+        QuizQuestion.course_id == course.id,
+        QuizQuestion.is_active == True,
+    ).count()
+    return CourseOut(
+        id=course.id,
+        owner_id=course.owner_id,
+        name=course.name,
+        description=course.description,
+        created_at=course.created_at,
+        updated_at=course.updated_at,
+        document_count=doc_count,
+        topic_count=topic_count,
+        chunk_count=chunk_count,
+        question_count=question_count,
+    )
 
 
 @router.post("", response_model=CourseOut, status_code=status.HTTP_201_CREATED)
@@ -27,17 +49,7 @@ def create_course(
     db.add(course)
     db.commit()
     db.refresh(course)
-
-    return CourseOut(
-        id=course.id,
-        owner_id=course.owner_id,
-        name=course.name,
-        description=course.description,
-        created_at=course.created_at,
-        updated_at=course.updated_at,
-        document_count=0,
-        topic_count=0,
-    )
+    return _build_course_out(course, db)
 
 
 @router.get("", response_model=List[CourseOut])
@@ -47,23 +59,7 @@ def list_courses(
 ):
     """List all courses belonging to the authenticated student."""
     courses = db.query(Course).filter(Course.owner_id == current_user.id).order_by(Course.created_at.desc()).all()
-    results = []
-    for c in courses:
-        doc_count = db.query(Document).filter(Document.course_id == c.id).count()
-        topic_count = db.query(Topic).filter(Topic.course_id == c.id).count()
-        results.append(
-            CourseOut(
-                id=c.id,
-                owner_id=c.owner_id,
-                name=c.name,
-                description=c.description,
-                created_at=c.created_at,
-                updated_at=c.updated_at,
-                document_count=doc_count,
-                topic_count=topic_count,
-            )
-        )
-    return results
+    return [_build_course_out(c, db) for c in courses]
 
 
 @router.get("/{course_id}", response_model=CourseOut)
@@ -72,18 +68,7 @@ def get_course(
     db: Session = Depends(get_db)
 ):
     """Retrieve course details by ID."""
-    doc_count = db.query(Document).filter(Document.course_id == course.id).count()
-    topic_count = db.query(Topic).filter(Topic.course_id == course.id).count()
-    return CourseOut(
-        id=course.id,
-        owner_id=course.owner_id,
-        name=course.name,
-        description=course.description,
-        created_at=course.created_at,
-        updated_at=course.updated_at,
-        document_count=doc_count,
-        topic_count=topic_count,
-    )
+    return _build_course_out(course, db)
 
 
 @router.patch("/{course_id}", response_model=CourseOut)
@@ -100,18 +85,7 @@ def update_course(
 
     db.commit()
     db.refresh(course)
-    doc_count = db.query(Document).filter(Document.course_id == course.id).count()
-    topic_count = db.query(Topic).filter(Topic.course_id == course.id).count()
-    return CourseOut(
-        id=course.id,
-        owner_id=course.owner_id,
-        name=course.name,
-        description=course.description,
-        created_at=course.created_at,
-        updated_at=course.updated_at,
-        document_count=doc_count,
-        topic_count=topic_count,
-    )
+    return _build_course_out(course, db)
 
 
 @router.delete("/{course_id}", status_code=status.HTTP_204_NO_CONTENT)
@@ -120,6 +94,7 @@ def delete_course(
     db: Session = Depends(get_db)
 ):
     """Delete a course and all associated documents, topics, quizzes, and learner state."""
+    retrieval_engine.invalidate_course(course.id)
     db.delete(course)
     db.commit()
     return None

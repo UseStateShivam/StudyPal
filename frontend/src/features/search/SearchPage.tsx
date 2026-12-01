@@ -1,158 +1,317 @@
 import React, { useState, useEffect } from 'react';
-import { api } from '../../lib/api';
-import { Course, SearchResponse } from '../../types';
-import { Search, SlidersHorizontal, BookOpen, ExternalLink, Sparkles } from 'lucide-react';
+import { Link } from 'react-router-dom';
+import { api, getApiErrorMessage } from '../../lib/api';
+import { useCourses } from '../../context/CourseContext';
+import { DocumentItem, TopicItem, SearchResponse } from '../../types';
+import { BookReaderDrawer } from '../../components/BookReaderDrawer';
+import { Search, BookOpen, SlidersHorizontal } from 'lucide-react';
+
+function highlightMatches(text: string, query: string): React.ReactNode {
+  const terms = Array.from(
+    new Set(
+      query
+        .trim()
+        .split(/\s+/)
+        .map((t) => t.replace(/[^\w-]/g, ''))
+        .filter((t) => t.length >= 3)
+    )
+  );
+  if (terms.length === 0) return text;
+  const escaped = terms.map((t) => t.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'));
+  const splitRegex = new RegExp(`(${escaped.join('|')})`, 'gi');
+  const matchRegex = new RegExp(`^(${escaped.join('|')})$`, 'i');
+  const parts = text.split(splitRegex);
+  return parts.map((part, idx) =>
+    matchRegex.test(part) ? (
+      <mark key={idx} className="bg-amber-100 text-ink px-0.5 rounded">
+        {part}
+      </mark>
+    ) : (
+      <React.Fragment key={idx}>{part}</React.Fragment>
+    )
+  );
+}
 
 export const SearchPage: React.FC = () => {
-  const [courses, setCourses] = useState<Course[]>([]);
-  const [selectedCourse, setSelectedCourse] = useState<Course | null>(null);
-  const [query, setQuery] = useState('How does gradient descent optimize parameters?');
+  const { activeCourse } = useCourses();
+  const [docs, setDocs] = useState<DocumentItem[]>([]);
+  const [topics, setTopics] = useState<TopicItem[]>([]);
+
+  const [query, setQuery] = useState('');
   const [method, setMethod] = useState<'hybrid' | 'tfidf' | 'embedding'>('hybrid');
+  const [topK, setTopK] = useState<number>(5);
+  const [filterDocId, setFilterDocId] = useState<string>('');
   const [results, setResults] = useState<SearchResponse | null>(null);
   const [loading, setLoading] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  // Reader Drawer
+  const [readerDocId, setReaderDocId] = useState<string | null>(null);
+  const [readerPage, setReaderPage] = useState<number | undefined>(undefined);
+  const [readerSnippet, setReaderSnippet] = useState<string | undefined>(undefined);
 
   useEffect(() => {
-    loadCourses();
-  }, []);
+    setResults(null);
+    setQuery('');
+    setFilterDocId('');
+    setError(null);
+    if (!activeCourse?.id) return;
 
-  const loadCourses = async () => {
-    try {
-      const res = await api.get<Course[]>('/courses');
-      setCourses(res.data);
-      if (res.data.length > 0) {
-        setSelectedCourse(res.data[0]);
-      }
-    } catch (e) {
-      console.error(e);
-    }
-  };
+    Promise.all([
+      api.get<DocumentItem[]>(`/courses/${activeCourse.id}/documents`),
+      api.get<TopicItem[]>(`/courses/${activeCourse.id}/topics`),
+    ])
+      .then(([dRes, tRes]) => {
+        setDocs(dRes.data.filter((d) => d.processing_status === 'completed'));
+        setTopics(tRes.data);
+      })
+      .catch(console.error);
+  }, [activeCourse?.id]);
 
-  const handleSearch = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!query.trim() || !selectedCourse) return;
+  const executeSearch = async (searchQuery: string) => {
+    if (!searchQuery.trim() || !activeCourse) return;
     setLoading(true);
+    setError(null);
     try {
-      const res = await api.post<SearchResponse>(`/courses/${selectedCourse.id}/search`, {
-        query,
+      const res = await api.post<SearchResponse>(`/courses/${activeCourse.id}/search`, {
+        query: searchQuery.trim(),
         retrieval_method: method,
-        top_k: 5,
+        top_k: topK,
+        document_id: filterDocId || undefined,
       });
       setResults(res.data);
-    } catch (e) {
-      console.error(e);
+    } catch (err) {
+      setError(getApiErrorMessage(err, 'Search failed. Please try again.'));
     } finally {
       setLoading(false);
     }
   };
 
+  const handleSearch = (e: React.FormEvent) => {
+    e.preventDefault();
+    executeSearch(query);
+  };
+
+  // Derive realistic sample queries from actual book topics (never hardcoded!)
+  const suggestedQueries = topics
+    .slice(0, 4)
+    .map((t) => {
+      const kws = (t.keywords || '')
+        .split(',')
+        .map((k) => k.trim())
+        .filter(Boolean);
+      return kws.length >= 2 ? `${kws[0]} ${kws[1]}` : t.label;
+    })
+    .filter(Boolean);
+
   return (
-    <div className="space-y-8">
-      <div>
-        <h1 className="text-2xl font-bold text-white">Question Retrieval & Note Grounding</h1>
-        <p className="text-sm text-slate-400 mt-1">
-          Zero-hallucination search. Retrieves exact passages extracted from your course notes using lexical and semantic representations.
+    <div className="space-y-6">
+      <div className="pb-5 border-b border-hairline">
+        <p className="text-xs font-mono uppercase tracking-wider text-ink-subtle">Passage Retrieval</p>
+        <h1 className="font-serif text-3xl font-medium text-ink tracking-tight mt-1">
+          Search Your Books &amp; Notes
+        </h1>
+        <p className="text-sm text-ink-muted mt-1">
+          Retrieves exact, verifiable excerpts from uploaded material with page citations — zero generated text.
         </p>
       </div>
 
-      {/* Search Input Box */}
-      <div className="bg-slate-900 border border-slate-800 p-6 rounded-2xl shadow-xl">
-        <form onSubmit={handleSearch} className="space-y-4">
-          <div className="relative">
-            <Search className="w-5 h-5 absolute left-4 top-3.5 text-slate-400" />
-            <input
-              type="text"
-              value={query}
-              onChange={(e) => setQuery(e.target.value)}
-              placeholder="Ask a question about your notes (e.g. What is the difference between supervised and unsupervised learning?)"
-              className="w-full pl-12 pr-4 py-3 bg-slate-950 border border-slate-700 rounded-xl text-white placeholder-slate-500 text-sm focus:border-sky-500 focus:outline-none focus:ring-1 focus:ring-sky-500 transition"
-            />
-          </div>
-
-          <div className="flex flex-wrap items-center justify-between gap-4 pt-2">
-            <div className="flex items-center gap-2">
-              <span className="text-xs font-semibold text-slate-400 flex items-center">
-                <SlidersHorizontal className="w-3.5 h-3.5 mr-1" />
-                Mode:
-              </span>
-              {(['hybrid', 'tfidf', 'embedding'] as const).map((m) => (
+      {!activeCourse ? (
+        <div className="bg-surface border border-hairline rounded-lg p-10 text-center text-sm text-ink-subtle">
+          Create or select a course first.
+        </div>
+      ) : docs.length === 0 ? (
+        <div className="bg-surface border border-hairline rounded-lg p-10 text-center space-y-3">
+          <p className="text-sm font-medium text-ink">No indexed documents available in this course yet</p>
+          <p className="text-xs text-ink-subtle">
+            Upload a PDF book or lecture notes in the Library to search across its pages.
+          </p>
+          <Link
+            to="/courses"
+            className="inline-flex items-center px-3.5 py-2 bg-cobalt-700 text-white text-xs font-semibold rounded-md hover:bg-cobalt-800"
+          >
+            Go to Library
+          </Link>
+        </div>
+      ) : (
+        <>
+          {/* Search Controls */}
+          <div className="bg-surface border border-hairline rounded-lg p-5 space-y-4">
+            <form onSubmit={handleSearch} className="space-y-4">
+              <div className="flex flex-col sm:flex-row gap-2.5">
+                <div className="relative flex-1">
+                  <Search className="w-4 h-4 absolute left-3.5 top-3 text-ink-subtle" />
+                  <input
+                    type="text"
+                    value={query}
+                    onChange={(e) => setQuery(e.target.value)}
+                    placeholder="Ask a question or search a concept in your book..."
+                    className="w-full pl-10 pr-4 py-2.5 bg-paper border border-hairline rounded-md text-ink placeholder-ink-subtle text-sm focus:border-cobalt-600 focus:bg-surface focus:outline-none"
+                  />
+                </div>
                 <button
-                  type="button"
-                  key={m}
-                  onClick={() => setMethod(m)}
-                  className={`px-3 py-1 rounded-lg text-xs font-medium uppercase tracking-wider transition cursor-pointer border ${
-                    method === m
-                      ? 'bg-sky-500/20 text-sky-300 border-sky-500/40'
-                      : 'bg-slate-950 text-slate-400 border-slate-800 hover:text-slate-200'
-                  }`}
+                  type="submit"
+                  disabled={loading || !query.trim()}
+                  className="px-5 py-2.5 bg-cobalt-700 hover:bg-cobalt-800 text-white font-semibold text-sm rounded-md transition disabled:opacity-50 shrink-0"
                 >
-                  {m === 'hybrid' ? 'Hybrid (Fused)' : m === 'tfidf' ? 'TF-IDF' : 'Dense Embedding'}
+                  {loading ? 'Searching...' : 'Search'}
                 </button>
-              ))}
-            </div>
+              </div>
 
-            <button
-              type="submit"
-              disabled={loading}
-              className="px-6 py-2.5 bg-sky-600 hover:bg-sky-500 text-white font-semibold text-sm rounded-xl shadow-lg shadow-sky-600/30 transition disabled:opacity-50 cursor-pointer"
-            >
-              {loading ? 'Searching...' : 'Search Passages'}
-            </button>
-          </div>
-        </form>
-      </div>
+              {suggestedQueries.length > 0 && (
+                <div className="flex flex-wrap items-center gap-2 text-xs">
+                  <span className="text-ink-subtle">From this book:</span>
+                  {suggestedQueries.map((sq, idx) => (
+                    <button
+                      key={idx}
+                      type="button"
+                      onClick={() => {
+                        setQuery(sq);
+                        executeSearch(sq);
+                      }}
+                      className="px-2.5 py-1 bg-paper hover:bg-rail border border-hairline rounded-md text-ink-muted hover:text-ink transition"
+                    >
+                      {sq}
+                    </button>
+                  ))}
+                </div>
+              )}
 
-      {/* Results Section */}
-      {results && (
-        <div className="space-y-4">
-          <div className="flex items-center justify-between text-xs text-slate-400">
-            <span>
-              Found <strong className="text-white">{results.total_results}</strong> relevant passages for "{results.query}"
-            </span>
-            <span className="uppercase tracking-wider font-semibold text-sky-400">
-              Retrieval Strategy: {results.retrieval_method_used}
-            </span>
-          </div>
-
-          {results.results.length === 0 ? (
-            <div className="text-center py-12 bg-slate-900/40 border border-slate-800 rounded-2xl text-slate-500 text-sm">
-              No passages found matching your query. Try broadening your keywords.
-            </div>
-          ) : (
-            results.results.map((item, idx) => (
-              <div
-                key={item.chunk_id || idx}
-                className="bg-slate-900 border border-slate-800 p-5 rounded-2xl hover:border-slate-700 transition"
-              >
-                <div className="flex items-center justify-between mb-3">
-                  <div className="flex items-center gap-2">
-                    <span className="p-1.5 bg-slate-800 rounded-md text-sky-400">
-                      <BookOpen className="w-4 h-4" />
-                    </span>
-                    <span className="text-sm font-bold text-white">{item.document_title}</span>
-                    {item.page_number && (
-                      <span className="text-xs text-slate-500">Page {item.page_number}</span>
-                    )}
-                  </div>
-                  <span className="text-xs font-mono font-semibold px-2 py-0.5 bg-sky-500/10 text-sky-400 border border-sky-500/20 rounded-md">
-                    Score: {item.similarity_score}
+              <div className="flex flex-wrap items-center justify-between gap-4 pt-3 border-t border-hairline text-xs">
+                <div className="flex flex-wrap items-center gap-2">
+                  <span className="text-ink-subtle flex items-center gap-1 mr-1">
+                    <SlidersHorizontal className="w-3.5 h-3.5" /> Mode:
                   </span>
+                  {(['hybrid', 'tfidf', 'embedding'] as const).map((m) => (
+                    <button
+                      type="button"
+                      key={m}
+                      onClick={() => setMethod(m)}
+                      className={`px-2.5 py-1 rounded-md font-medium border transition ${
+                        method === m
+                          ? 'bg-cobalt-50 text-cobalt-700 border-cobalt-100'
+                          : 'bg-paper text-ink-muted border-hairline hover:text-ink'
+                      }`}
+                    >
+                      {m === 'hybrid' ? 'Hybrid (TF-IDF + Semantic)' : m === 'tfidf' ? 'Exact Keywords' : 'Semantic Meaning'}
+                    </button>
+                  ))}
                 </div>
 
-                <p className="text-sm text-slate-300 leading-relaxed bg-slate-950/60 p-4 rounded-xl border border-slate-800/80 font-serif">
-                  "{item.passage}"
-                </p>
+                <div className="flex items-center gap-3">
+                  {docs.length > 1 && (
+                    <select
+                      value={filterDocId}
+                      onChange={(e) => setFilterDocId(e.target.value)}
+                      className="px-2.5 py-1 bg-paper border border-hairline rounded-md text-ink text-xs focus:outline-none"
+                    >
+                      <option value="">All Documents ({docs.length})</option>
+                      {docs.map((d) => (
+                        <option key={d.id} value={d.id}>
+                          {d.original_filename}
+                        </option>
+                      ))}
+                    </select>
+                  )}
 
-                {item.topic_label && (
-                  <div className="mt-3 flex items-center justify-between text-xs text-slate-500">
-                    <span>Topic: <strong className="text-slate-400">{item.topic_label}</strong></span>
-                    <span>Direct source excerpt</span>
-                  </div>
-                )}
+                  <select
+                    value={topK}
+                    onChange={(e) => setTopK(Number(e.target.value))}
+                    className="px-2.5 py-1 bg-paper border border-hairline rounded-md text-ink text-xs focus:outline-none"
+                  >
+                    <option value={5}>Top 5</option>
+                    <option value={10}>Top 10</option>
+                    <option value={15}>Top 15</option>
+                  </select>
+                </div>
               </div>
-            ))
+            </form>
+          </div>
+
+          {error && (
+            <div className="p-3 bg-red-50 border border-red-200 rounded-md text-xs text-red-800">
+              {error}
+            </div>
           )}
-        </div>
+
+          {/* Results */}
+          {results && (
+            <div className="space-y-4">
+              <div className="flex items-center justify-between text-xs text-ink-subtle">
+                <span>
+                  Showing <strong className="text-ink font-mono">{results.total_results}</strong> passages for{' '}
+                  <span className="italic text-ink">"{results.query}"</span>
+                </span>
+                <span className="font-mono uppercase">Mode: {results.retrieval_method_used}</span>
+              </div>
+
+              {results.results.length === 0 ? (
+                <div className="bg-surface border border-hairline rounded-lg p-10 text-center text-sm text-ink-subtle">
+                  No direct matches found. Try switching to <strong>Hybrid</strong> or <strong>Semantic Meaning</strong> mode, or broaden your keywords.
+                </div>
+              ) : (
+                <div className="space-y-3">
+                  {results.results.map((item, idx) => (
+                    <article
+                      key={item.chunk_id || idx}
+                      className="bg-surface border border-hairline rounded-lg p-5 space-y-3"
+                    >
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div className="flex items-center gap-2 min-w-0">
+                          <BookOpen className="w-4 h-4 text-cobalt-700 shrink-0" />
+                          <span className="text-sm font-semibold text-ink truncate">
+                            {item.document_title}
+                          </span>
+                          {item.page_number && (
+                            <span className="px-2 py-0.5 bg-paper border border-hairline rounded font-mono text-[11px] text-ink-muted shrink-0">
+                              Page {item.page_number}
+                            </span>
+                          )}
+                          {item.topic_label && (
+                            <span className="px-2 py-0.5 bg-cobalt-50 text-cobalt-700 rounded text-[11px] font-medium shrink-0">
+                              {item.topic_label}
+                            </span>
+                          )}
+                        </div>
+
+                        <span className="font-mono text-xs text-ink-subtle tabular-nums">
+                          Score {item.similarity_score.toFixed(3)}
+                        </span>
+                      </div>
+
+                      <blockquote className="font-serif text-[16px] leading-[1.7] text-ink bg-paper/70 p-4 rounded-md border-l-2 border-cobalt-700">
+                        {highlightMatches(item.passage, results.query)}
+                      </blockquote>
+
+                      <div className="flex items-center justify-end">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setReaderDocId(item.document_id);
+                            setReaderPage(item.page_number);
+                            setReaderSnippet(item.passage);
+                          }}
+                          className="text-xs font-semibold text-cobalt-700 hover:underline"
+                        >
+                          Open surrounding pages in reader →
+                        </button>
+                      </div>
+                    </article>
+                  ))}
+                </div>
+              )}
+            </div>
+          )}
+        </>
       )}
+
+      <BookReaderDrawer
+        key={`${readerDocId || 'none'}-${readerPage || 0}`}
+        documentId={readerDocId}
+        initialPage={readerPage}
+        highlightSnippet={readerSnippet}
+        onClose={() => setReaderDocId(null)}
+      />
     </div>
   );
 };
