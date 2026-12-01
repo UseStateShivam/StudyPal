@@ -287,6 +287,26 @@ class TopicClusterer:
 
         X = np.asarray(vectors, dtype=np.float32)
 
+        # Fallback to TF-IDF + TruncatedSVD (LSA) when dense embeddings are unavailable (e.g. serverless)
+        if X.shape[0] == n_chunks and np.allclose(X, 0.0):
+            logger.info("Dense embeddings unavailable; using TF-IDF + SVD representations for topic clustering.")
+            texts = [c["text_content"] for c in chunks]
+            tfidf_vec = TfidfVectorizer(
+                stop_words=list(BOOK_BOILERPLATE_STOPWORDS),
+                max_features=2000,
+                ngram_range=(1, 2),
+                sublinear_tf=True,
+            )
+            tfidf_mat = tfidf_vec.fit_transform(texts)
+            n_comp = min(64, tfidf_mat.shape[0] - 1, tfidf_mat.shape[1] - 1)
+            if n_comp >= 2:
+                from sklearn.decomposition import TruncatedSVD
+                from sklearn.preprocessing import normalize
+                svd = TruncatedSVD(n_components=n_comp, random_state=self.random_state)
+                X = normalize(svd.fit_transform(tfidf_mat)).astype(np.float32)
+            else:
+                X = tfidf_mat.toarray().astype(np.float32)
+
         if n_clusters is not None:
             k = min(max(2, n_clusters), n_chunks - 1)
             km = KMeans(

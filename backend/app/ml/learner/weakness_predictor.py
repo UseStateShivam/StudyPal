@@ -12,7 +12,6 @@ Safeguards:
 
 from typing import List, Dict, Any, Optional, Tuple
 import numpy as np
-import pandas as pd
 from sklearn.linear_model import LogisticRegression
 from sklearn.ensemble import RandomForestClassifier
 from sklearn.dummy import DummyClassifier
