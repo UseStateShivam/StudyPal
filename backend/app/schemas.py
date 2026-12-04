@@ -75,6 +75,26 @@ class DocumentOutlineItem(BaseModel):
     page: int
 
 
+class DocumentPresignRequest(BaseModel):
+    filename: str = Field(min_length=1, max_length=250)
+    file_size_bytes: int = Field(ge=1)
+
+
+class DocumentPresignResponse(BaseModel):
+    direct_upload: bool
+    signed_url: Optional[str] = None
+    object_key: Optional[str] = None
+    bucket: Optional[str] = None
+    max_file_size_bytes: int
+
+
+class DocumentFromStorageRequest(BaseModel):
+    original_filename: str = Field(min_length=1, max_length=250)
+    object_key: str = Field(min_length=1, max_length=500)
+    bucket: Optional[str] = None
+    file_size_bytes: int = Field(ge=1)
+
+
 class DocumentOut(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 

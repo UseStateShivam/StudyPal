@@ -1,8 +1,9 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useState, useRef } from 'react';
 import { Link } from 'react-router-dom';
 import { api } from '../../lib/api';
 import { useCourses } from '../../context/CourseContext';
 import { CourseProgressOverview } from '../../types';
+import { Loader2, Info } from 'lucide-react';
 import {
   LineChart,
   Line,
@@ -15,20 +16,31 @@ import {
 
 export const ProgressPage: React.FC = () => {
   const { activeCourse } = useCourses();
+  const loadSeqRef = useRef(0);
   const [progress, setProgress] = useState<CourseProgressOverview | null>(null);
   const [loading, setLoading] = useState(false);
 
   useEffect(() => {
+    const seq = ++loadSeqRef.current;
+    setProgress(null);
     if (!activeCourse?.id) {
-      setProgress(null);
+      setLoading(false);
       return;
     }
     setLoading(true);
     api
       .get<CourseProgressOverview>(`/courses/${activeCourse.id}/progress`)
-      .then((res) => setProgress(res.data))
+      .then((res) => {
+        if (seq === loadSeqRef.current) {
+          setProgress(res.data);
+        }
+      })
       .catch(console.error)
-      .finally(() => setLoading(false));
+      .finally(() => {
+        if (seq === loadSeqRef.current) {
+          setLoading(false);
+        }
+      });
   }, [activeCourse?.id]);
 
   return (
@@ -45,7 +57,15 @@ export const ProgressPage: React.FC = () => {
       </div>
 
       {loading ? (
-        <div className="py-16 text-center text-sm text-ink-subtle">Loading mastery data...</div>
+        <div className="bg-surface border border-hairline rounded-lg p-12 text-center space-y-2.5">
+          <Loader2 className="w-6 h-6 animate-spin text-cobalt-700 mx-auto" />
+          <p className="text-sm font-semibold text-ink">
+            Computing BKT mastery analytics for "{activeCourse?.name}"...
+          </p>
+          <p className="text-xs text-ink-subtle">
+            Evaluating recorded quiz responses and sequential mastery trajectory.
+          </p>
+        </div>
       ) : !progress ? (
         <div className="bg-surface border border-hairline rounded-lg p-10 text-center text-sm text-ink-subtle">
           Select or create a course to view progress.
@@ -233,6 +253,18 @@ export const ProgressPage: React.FC = () => {
               </div>
             )}
           </section>
+
+          <div className="p-3.5 rounded-md bg-paper border border-hairline text-xs text-ink-muted flex items-start gap-2.5">
+            <Info className="w-4 h-4 text-cobalt-700 shrink-0 mt-0.5" />
+            <div>
+              <strong className="text-ink">Learner Modeling Formula:</strong> Bayesian Knowledge Tracing updates
+              mastery <span className="font-mono">P(L_t | obs)</span> after each response using Bayes&apos; rule
+              and learning transition <span className="font-mono">P(T)=0.15</span>. Once{' '}
+              <span className="font-mono">&ge;20</span> attempts exist across correct and incorrect outcomes, a
+              leak-free supervised classifier (Logistic Regression / Random Forest) estimates next-attempt error
+              probability.
+            </div>
+          </div>
         </>
       )}
     </div>

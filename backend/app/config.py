@@ -35,6 +35,9 @@ class Settings(BaseSettings):
     UPLOAD_DIR: str = "./data/uploads"
     MAX_UPLOAD_SIZE_BYTES: int = 150 * 1024 * 1024  # 150 MB (supports full book PDFs)
     ALLOWED_EXTENSIONS: List[str] = ["pdf", "txt"]
+    SUPABASE_URL: Optional[str] = None
+    SUPABASE_SERVICE_ROLE_KEY: Optional[str] = None
+    SUPABASE_STORAGE_BUCKET: str = "studypal-docs"
 
     # Ingestion & Chunking
     CHUNK_TARGET_WORDS: int = 200
@@ -84,6 +87,23 @@ class Settings(BaseSettings):
             return not os.access(str(self.BASE_DIR), os.W_OK)
         except Exception:
             return True
+
+    def get_supabase_base_url(self) -> Optional[str]:
+        raw = (os.getenv("SUPABASE_URL") or self.SUPABASE_URL or "").strip()
+        if not raw:
+            return None
+        # Normalize in case user pasted .../rest/v1/
+        for suffix in ("/rest/v1/", "/rest/v1"):
+            if raw.endswith(suffix):
+                raw = raw[: -len(suffix)]
+        return raw.rstrip("/")
+
+    def get_supabase_service_key(self) -> Optional[str]:
+        raw = (os.getenv("SUPABASE_SERVICE_ROLE_KEY") or self.SUPABASE_SERVICE_ROLE_KEY or "").strip()
+        return raw or None
+
+    def is_supabase_storage_enabled(self) -> bool:
+        return bool(self.get_supabase_base_url() and self.get_supabase_service_key())
 
     def is_ephemeral_serverless_sqlite(self) -> bool:
         """True when running in a serverless runtime backed only by ephemeral /tmp SQLite."""

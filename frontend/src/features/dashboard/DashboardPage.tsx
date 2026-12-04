@@ -1,4 +1,4 @@
-import React, { useEffect, useState, useCallback } from 'react';
+import React, { useEffect, useState, useCallback, useRef } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
 import { api, getApiErrorMessage } from '../../lib/api';
 import { useCourses } from '../../context/CourseContext';
@@ -12,11 +12,13 @@ import {
   Clock,
   AlertCircle,
   Plus,
+  Loader2,
 } from 'lucide-react';
 
 export const DashboardPage: React.FC = () => {
   const { courses, activeCourse, loadingCourses, refreshCourses } = useCourses();
   const navigate = useNavigate();
+  const loadSeqRef = useRef(0);
 
   const [documents, setDocuments] = useState<DocumentItem[]>([]);
   const [recs, setRecs] = useState<RecommendationResponse | null>(null);
@@ -35,6 +37,7 @@ export const DashboardPage: React.FC = () => {
   const [readerSnippet, setReaderSnippet] = useState<string | undefined>(undefined);
 
   const loadCourseOverview = useCallback(async (courseId: string) => {
+    const seq = ++loadSeqRef.current;
     try {
       setLoadingDetails(true);
       const [docsRes, recRes, progRes] = await Promise.all([
@@ -42,23 +45,28 @@ export const DashboardPage: React.FC = () => {
         api.get<RecommendationResponse>(`/courses/${courseId}/recommendations`),
         api.get<CourseProgressOverview>(`/courses/${courseId}/progress`),
       ]);
+      if (seq !== loadSeqRef.current) return;
       setDocuments(docsRes.data);
       setRecs(recRes.data);
       setProgress(progRes.data);
     } catch (e) {
       console.error(e);
     } finally {
-      setLoadingDetails(false);
+      if (seq === loadSeqRef.current) {
+        setLoadingDetails(false);
+      }
     }
   }, []);
 
   useEffect(() => {
+    setDocuments([]);
+    setRecs(null);
+    setProgress(null);
     if (activeCourse?.id) {
       loadCourseOverview(activeCourse.id);
     } else {
-      setDocuments([]);
-      setRecs(null);
-      setProgress(null);
+      loadSeqRef.current++;
+      setLoadingDetails(false);
     }
   }, [activeCourse?.id, loadCourseOverview]);
 
@@ -128,8 +136,9 @@ export const DashboardPage: React.FC = () => {
           Create your first course to upload a book or notes
         </h1>
         <p className="text-sm text-ink-muted mt-2 leading-relaxed">
-          Organize materials by subject. Once you create a course, you can upload full PDF textbooks
-          (up to 150 MB) or plain-text notes, search passages by page, and practice extracted quizzes.
+          Organize study materials by academic subject. Upload selectable-text PDF or TXT notes to
+          automatically extract concept topics, search verbatim passages with page citations, and track topic
+          mastery via Bayesian Knowledge Tracing.
         </p>
 
         {createError && (
@@ -212,6 +221,37 @@ export const DashboardPage: React.FC = () => {
           </Link>
         </div>
       </div>
+
+      {/* Academic Architecture Pipeline Strip */}
+      <div className="bg-surface border border-hairline rounded-lg p-4 grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3 text-xs">
+        <div className="p-2.5 rounded bg-paper border border-hairline">
+          <div className="font-mono text-[10.5px] text-cobalt-700 font-semibold uppercase">01 · Ingestion</div>
+          <p className="text-ink font-medium mt-0.5">PyMuPDF &amp; Passage Chunking</p>
+          <p className="text-ink-subtle mt-0.5">Extracts clean page text into 200-word overlapping chunks.</p>
+        </div>
+        <div className="p-2.5 rounded bg-paper border border-hairline">
+          <div className="font-mono text-[10.5px] text-cobalt-700 font-semibold uppercase">02 · Clustering</div>
+          <p className="text-ink font-medium mt-0.5">K-Means++ Topic Discovery</p>
+          <p className="text-ink-subtle mt-0.5">Groups related passages and derives contrastive TF-IDF labels.</p>
+        </div>
+        <div className="p-2.5 rounded bg-paper border border-hairline">
+          <div className="font-mono text-[10.5px] text-cobalt-700 font-semibold uppercase">03 · Assessment</div>
+          <p className="text-ink font-medium mt-0.5">Extractive Book-Grounded MCQs</p>
+          <p className="text-ink-subtle mt-0.5">Synthesizes verifiable questions directly from source text.</p>
+        </div>
+        <div className="p-2.5 rounded bg-paper border border-hairline">
+          <div className="font-mono text-[10.5px] text-cobalt-700 font-semibold uppercase">04 · Learner Model</div>
+          <p className="text-ink font-medium mt-0.5">Bayesian Knowledge Tracing</p>
+          <p className="text-ink-subtle mt-0.5">Estimates latent mastery and ranks revision priorities.</p>
+        </div>
+      </div>
+
+      {loadingDetails && (
+        <div className="px-4 py-2.5 bg-cobalt-50 border border-cobalt-100 rounded-md text-xs text-cobalt-800 flex items-center gap-2">
+          <Loader2 className="w-3.5 h-3.5 animate-spin text-cobalt-700" />
+          <span>Refreshing overview metrics and study queue for "{activeCourse?.name}"...</span>
+        </div>
+      )}
 
       {/* Compact Metrics Strip */}
       <div className="bg-surface border border-hairline rounded-lg grid grid-cols-2 sm:grid-cols-5 divide-y sm:divide-y-0 sm:divide-x divide-hairline">

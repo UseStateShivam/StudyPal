@@ -1,4 +1,4 @@
-import React, { useEffect, useState, useCallback } from 'react';
+import React, { useEffect, useState, useCallback, useRef } from 'react';
 import { Link } from 'react-router-dom';
 import { api, getApiErrorMessage } from '../../lib/api';
 import { useCourses } from '../../context/CourseContext';
@@ -19,6 +19,8 @@ import {
   Clock,
   Layers,
   Upload,
+  Loader2,
+  Info,
 } from 'lucide-react';
 
 function formatKeywordLabel(kw: string): string {
@@ -37,6 +39,9 @@ function formatKeywordLabel(kw: string): string {
 
 export const TopicsPage: React.FC = () => {
   const { activeCourse, refreshCourses } = useCourses();
+  const courseReqSeqRef = useRef(0);
+  const topicDetailSeqRef = useRef(0);
+
   const [topics, setTopics] = useState<TopicItem[]>([]);
   const [docs, setDocs] = useState<DocumentItem[]>([]);
   const [selectedTopic, setSelectedTopic] = useState<TopicItem | null>(null);
@@ -61,23 +66,37 @@ export const TopicsPage: React.FC = () => {
   const [readerSnippet, setReaderSnippet] = useState<string | undefined>(undefined);
 
   const loadTopicDetail = useCallback(async (topic: TopicItem) => {
+    const seq = ++topicDetailSeqRef.current;
     setSelectedTopic(topic);
     setSelectedDocFilter('all');
     setShowAllPassages(false);
+    setRelatedContent(null);
     setLoadingRelated(true);
     try {
       const res = await api.get<TopicRelatedContent>(`/topics/${topic.id}/related-content`);
-      setRelatedContent(res.data);
+      if (seq === topicDetailSeqRef.current) {
+        setRelatedContent(res.data);
+      }
     } catch (e) {
       console.error(e);
-      setRelatedContent(null);
+      if (seq === topicDetailSeqRef.current) {
+        setRelatedContent(null);
+      }
     } finally {
-      setLoadingRelated(false);
+      if (seq === topicDetailSeqRef.current) {
+        setLoadingRelated(false);
+      }
     }
   }, []);
 
   const loadTopics = useCallback(
     async (courseId: string, preserveSelectedId?: string) => {
+      const seq = ++courseReqSeqRef.current;
+      // Clear stale data from previous course immediately so user never sees old course topics while switching
+      setTopics([]);
+      setDocs([]);
+      setSelectedTopic(null);
+      setRelatedContent(null);
       setLoadingTopics(true);
       setClusterNotice(null);
       try {
@@ -85,6 +104,8 @@ export const TopicsPage: React.FC = () => {
           api.get<TopicItem[]>(`/courses/${courseId}/topics`),
           api.get<DocumentItem[]>(`/courses/${courseId}/documents`),
         ]);
+        if (seq !== courseReqSeqRef.current) return;
+
         setTopics(topRes.data);
         setDocs(docRes.data);
         if (topRes.data.length > 0) {
@@ -92,14 +113,13 @@ export const TopicsPage: React.FC = () => {
             (preserveSelectedId && topRes.data.find((t) => t.id === preserveSelectedId)) ||
             topRes.data[0];
           await loadTopicDetail(target);
-        } else {
-          setSelectedTopic(null);
-          setRelatedContent(null);
         }
       } catch (e) {
         console.error(e);
       } finally {
-        setLoadingTopics(false);
+        if (seq === courseReqSeqRef.current) {
+          setLoadingTopics(false);
+        }
       }
     },
     [loadTopicDetail]
@@ -109,14 +129,15 @@ export const TopicsPage: React.FC = () => {
     if (activeCourse?.id) {
       loadTopics(activeCourse.id);
     } else {
+      courseReqSeqRef.current++;
       setTopics([]);
       setDocs([]);
       setSelectedTopic(null);
       setRelatedContent(null);
+      setLoadingTopics(false);
     }
   }, [activeCourse?.id, loadTopics]);
 
-  // Auto-poll if any document in the active course is currently indexing
   const hasBusyDocs = docs.some(
     (d) => d.processing_status === 'pending' || d.processing_status === 'processing'
   );
@@ -169,7 +190,7 @@ export const TopicsPage: React.FC = () => {
         await loadTopicDetail(res.data.topics[0]);
       }
       setClusterNotice(
-        `Extracted ${res.data.n_clusters} topics (cohesion score: ${res.data.silhouette_score.toFixed(3)}) and updated the quiz bank.`
+        `Extracted ${res.data.n_clusters} concept clusters (Silhouette cohesion score: ${res.data.silhouette_score.toFixed(3)}) and regenerated the MCQ bank.`
       );
       await refreshCourses(activeCourse.id);
     } catch (err) {
@@ -231,21 +252,21 @@ export const TopicsPage: React.FC = () => {
       <div className="flex flex-col lg:flex-row lg:items-end justify-between gap-4 pb-5 border-b border-hairline">
         <div>
           <p className="text-xs font-mono uppercase tracking-wider text-ink-subtle">
-            Topic Extraction &amp; Content Map
+            Step 2 · Unsupervised Topic Discovery (K-Means++ &amp; c-TF-IDF)
           </p>
           <h1 className="font-serif text-3xl font-medium text-ink tracking-tight mt-1">
             {activeCourse ? `${activeCourse.name} — Extracted Topics` : 'Extracted Topics'}
           </h1>
           <p className="text-sm text-ink-muted mt-1 max-w-2xl">
-            Each topic below defines a core theme discovered from your uploaded PDFs, paired with its key
-            takeaways and exact source passages.
+            Passages from your course PDFs are partitioned via K-Means++ clustering into coherent concept themes.
+            Select a topic on the left to inspect its definition, extracted takeaways, and verbatim source passages.
           </p>
         </div>
 
-        {topics.length > 0 && (
+        {topics.length > 0 && !loadingTopics && (
           <div className="flex flex-wrap items-center gap-2 shrink-0">
             <label htmlFor="cluster-count" className="text-xs text-ink-subtle font-medium">
-              Topic Count:
+              Clusters (K):
             </label>
             <select
               id="cluster-count"
@@ -253,7 +274,7 @@ export const TopicsPage: React.FC = () => {
               onChange={(e) => setClusterChoice(e.target.value)}
               className="px-2.5 py-1.5 text-xs bg-surface border border-hairline rounded-md text-ink focus:outline-none focus:border-cobalt-600"
             >
-              <option value="auto">Auto (Best Fit)</option>
+              <option value="auto">Auto (Silhouette)</option>
               <option value="3">3 topics</option>
               <option value="4">4 topics</option>
               <option value="5">5 topics</option>
@@ -269,7 +290,7 @@ export const TopicsPage: React.FC = () => {
               className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold border border-hairline bg-surface hover:bg-rail text-ink rounded-md transition disabled:opacity-50"
             >
               <RefreshCw className={`w-3.5 h-3.5 ${reclustering ? 'animate-spin' : ''}`} />
-              {reclustering ? 'Extracting...' : 'Re-extract'}
+              {reclustering ? 'Re-clustering...' : 'Re-cluster'}
             </button>
             <Link
               to="/quiz"
@@ -287,7 +308,7 @@ export const TopicsPage: React.FC = () => {
         <div className="bg-amber-50/70 border border-amber-200 rounded-lg p-4 space-y-2.5">
           <div className="flex items-center gap-2 text-xs font-semibold text-amber-900">
             <Clock className="w-4 h-4 animate-spin text-amber-700" />
-            <span>Indexing uploaded documents and updating topic breakdown...</span>
+            <span>Indexing uploaded documents and updating topic clusters...</span>
           </div>
           <div className="space-y-2">
             {docs
@@ -313,7 +334,7 @@ export const TopicsPage: React.FC = () => {
       )}
 
       {/* Quick Stats Strip */}
-      {topics.length > 0 && (
+      {topics.length > 0 && !loadingTopics && (
         <div className="bg-surface border border-hairline rounded-lg grid grid-cols-2 sm:grid-cols-4 divide-y sm:divide-y-0 sm:divide-x divide-hairline">
           <div className="px-4 py-3">
             <div className="text-[11px] uppercase tracking-wider text-ink-subtle">Extracted Topics</div>
@@ -359,14 +380,22 @@ export const TopicsPage: React.FC = () => {
             Go to Courses &amp; PDFs
           </Link>
         </div>
-      ) : loadingTopics && topics.length === 0 ? (
-        <div className="py-16 text-center text-sm text-ink-subtle">Loading extracted topics...</div>
+      ) : loadingTopics ? (
+        <div className="bg-surface border border-hairline rounded-lg p-12 text-center space-y-2.5">
+          <Loader2 className="w-6 h-6 animate-spin text-cobalt-700 mx-auto" />
+          <p className="text-sm font-semibold text-ink">
+            Loading extracted topics for "{activeCourse.name}"...
+          </p>
+          <p className="text-xs text-ink-subtle max-w-md mx-auto">
+            Fetching discovered concept clusters, contrastive TF-IDF labels, and indexed passages from the database.
+          </p>
+        </div>
       ) : topics.length === 0 && !hasBusyDocs ? (
         <div className="bg-surface border border-hairline rounded-lg p-12 text-center space-y-3">
           <Layers className="w-8 h-8 text-ink-subtle mx-auto" />
           <p className="text-sm font-medium text-ink">No topics extracted yet for {activeCourse.name}</p>
           <p className="text-xs text-ink-subtle max-w-md mx-auto">
-            Upload one or more PDF files in Courses &amp; PDFs — StudyPal will automatically extract topics,
+            Upload one or more PDF files in Courses &amp; PDFs — StudyPal will run K-Means++ clustering,
             organize all passages under each topic, and prepare your quiz.
           </p>
           <Link
@@ -561,7 +590,7 @@ export const TopicsPage: React.FC = () => {
                   {activeSummary && (
                     <div className="p-4 rounded-md bg-paper border-l-[3px] border-l-cobalt-700 border border-hairline space-y-1">
                       <div className="text-[11px] font-mono uppercase tracking-wider text-cobalt-700 font-semibold">
-                        Topic Definition
+                        Topic Definition (Centroid Extractive Summary)
                       </div>
                       <p className="text-[14.5px] text-ink leading-relaxed">{activeSummary}</p>
                     </div>
@@ -572,7 +601,7 @@ export const TopicsPage: React.FC = () => {
                     {activeKeywords.length > 0 && (
                       <div className="space-y-2">
                         <div className="text-[11px] font-semibold uppercase tracking-wider text-ink-subtle">
-                          Core Concepts Covered
+                          Core Concepts (c-TF-IDF Keyphrases)
                         </div>
                         <div className="flex flex-wrap gap-1.5">
                           {activeKeywords.map((kw, idx) => (
@@ -620,8 +649,11 @@ export const TopicsPage: React.FC = () => {
 
                 {/* 2. Key Takeaways Extracted Under This Topic */}
                 {loadingRelated ? (
-                  <div className="bg-surface border border-hairline rounded-lg p-12 text-center text-sm text-ink-subtle">
-                    Loading structured topic content...
+                  <div className="bg-surface border border-hairline rounded-lg p-12 text-center space-y-2">
+                    <Loader2 className="w-5 h-5 animate-spin text-cobalt-700 mx-auto" />
+                    <p className="text-sm text-ink-muted">
+                      Loading takeaways and source passages for "{selectedTopic.label}"...
+                    </p>
                   </div>
                 ) : relatedContent ? (
                   <>
@@ -688,7 +720,7 @@ export const TopicsPage: React.FC = () => {
                             )
                           </h3>
                           <p className="text-xs text-ink-subtle mt-0.5">
-                            Verbatim excerpts from your uploaded documents grouped under this topic
+                            Verbatim excerpts from your uploaded documents assigned to this topic cluster
                           </p>
                         </div>
 
@@ -801,6 +833,18 @@ export const TopicsPage: React.FC = () => {
                     </div>
                   </>
                 ) : null}
+
+                {/* Academic Clustering Note */}
+                <div className="p-3.5 rounded-md bg-paper border border-hairline text-xs text-ink-muted flex items-start gap-2.5">
+                  <Info className="w-4 h-4 text-cobalt-700 shrink-0 mt-0.5" />
+                  <div>
+                    <strong className="text-ink">Topic Discovery Method:</strong> Chunks are clustered with{' '}
+                    <span className="font-mono">K-Means++</span> initialization, choosing cluster count{' '}
+                    <span className="font-mono">K</span> via Silhouette cohesion evaluation. Distinct labels are
+                    derived using contrastive cluster-pooled <span className="font-mono">c-TF-IDF</span> so
+                    shared boilerplate terms do not mask topic-specific concepts.
+                  </div>
+                </div>
               </>
             ) : null}
           </section>

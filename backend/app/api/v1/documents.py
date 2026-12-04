@@ -9,7 +9,7 @@ from typing import List, Optional
 from pathlib import Path
 from fastapi import APIRouter, Depends, UploadFile, File, BackgroundTasks, Query, status
 from fastapi.concurrency import run_in_threadpool
-from fastapi.responses import FileResponse, Response
+from fastapi.responses import FileResponse, Response, RedirectResponse
 from sqlalchemy.orm import Session
 from app.db.session import get_db, SessionLocal
 from app.db.models import Document, DocumentBlob, DocumentChunk, Course
@@ -19,6 +19,9 @@ from app.schemas import (
     DocumentChunkOut,
     DocumentChunksPageOut,
     DocumentOutlineItem,
+    DocumentPresignRequest,
+    DocumentPresignResponse,
+    DocumentFromStorageRequest,
 )
 from app.dependencies import get_user_course
 from app.config import settings
@@ -32,9 +35,11 @@ from app.ml.ingestion.chunker import (
     extract_pdf_book,
     extract_text_from_txt,
     chunk_document,
+    compute_sha256,
 )
 from app.ml.content.retrieval import retrieval_engine
 from app.services.course_indexing import sync_course_topics_and_quizzes, get_course_lock
+from app.services import supabase_storage
 
 router = APIRouter(tags=["Documents"])
 
@@ -99,6 +104,7 @@ def process_document_pipeline(document_id: str):
 
     with get_course_lock(course_id):
         db: Session = SessionLocal()
+        temp_storage_to_cleanup: Optional[Path] = None
         try:
             doc = db.query(Document).filter(Document.id == document_id).first()
             if not doc:
@@ -111,18 +117,27 @@ def process_document_pipeline(document_id: str):
             doc.error_message = None
             db.commit()
 
-            storage_path = Path(doc.storage_identifier)
-            if not storage_path.exists():
-                blob = db.query(DocumentBlob).filter(DocumentBlob.document_id == doc.id).first()
-                if blob and blob.content_bytes:
-                    storage_path.parent.mkdir(parents=True, exist_ok=True)
-                    storage_path.write_bytes(blob.content_bytes)
-                else:
-                    doc.processing_status = "failed"
-                    doc.processing_stage = "Failed"
-                    doc.error_message = "Uploaded file was missing from local storage."
-                    db.commit()
-                    return
+            sb_ref = supabase_storage.parse_storage_ref(doc.storage_identifier)
+            if sb_ref:
+                bucket, obj_key = sb_ref
+                tmp_path = settings.get_upload_path() / f"tmp_{doc.id}.{doc.file_type}"
+                _update_stage(db, doc, "Fetching PDF from Supabase Storage...", 8)
+                supabase_storage.download_object_to_path(obj_key, tmp_path, bucket=bucket)
+                storage_path = tmp_path
+                temp_storage_to_cleanup = tmp_path
+            else:
+                storage_path = Path(doc.storage_identifier)
+                if not storage_path.exists():
+                    blob = db.query(DocumentBlob).filter(DocumentBlob.document_id == doc.id).first()
+                    if blob and blob.content_bytes:
+                        storage_path.parent.mkdir(parents=True, exist_ok=True)
+                        storage_path.write_bytes(blob.content_bytes)
+                    else:
+                        doc.processing_status = "failed"
+                        doc.processing_stage = "Failed"
+                        doc.error_message = "Uploaded file was missing from local storage."
+                        db.commit()
+                        return
 
             # 1. Extraction (with page-level progress updates for large books)
             def on_extract_progress(done_pages: int, total_pages: int):
@@ -221,7 +236,135 @@ def process_document_pipeline(document_id: str):
                 doc.error_message = f"Processing error: {str(e)}"
                 db.commit()
         finally:
+            if temp_storage_to_cleanup and temp_storage_to_cleanup.exists():
+                try:
+                    temp_storage_to_cleanup.unlink()
+                except Exception:
+                    pass
             db.close()
+
+
+@router.post("/courses/{course_id}/documents/presign", response_model=DocumentPresignResponse)
+def presign_document_upload(
+    course_id: str,
+    req: DocumentPresignRequest,
+    course: Course = Depends(get_user_course),
+):
+    """Issue a signed direct-upload URL to Supabase Storage when configured (lifts Vercel 4.5 MB limit to 50 MB)."""
+    ext = req.filename.split(".")[-1].lower() if "." in req.filename else ""
+    if ext not in settings.ALLOWED_EXTENSIONS:
+        raise UnsupportedFileFormatException(ext)
+
+    if not settings.is_supabase_storage_enabled():
+        return DocumentPresignResponse(
+            direct_upload=False,
+            max_file_size_bytes=settings.MAX_UPLOAD_SIZE_BYTES,
+        )
+
+    supabase_free_cap = 50 * 1024 * 1024
+    if req.file_size_bytes > supabase_free_cap:
+        raise StudyPalException(
+            status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+            code="FILE_TOO_LARGE",
+            message="File exceeds the 50 MB Supabase Storage free-tier file limit.",
+        )
+
+    object_key = f"{course.id}/{uuid.uuid4()}.{ext}"
+    bucket = settings.SUPABASE_STORAGE_BUCKET
+    signed_url = supabase_storage.create_signed_upload_url(object_key=object_key, bucket=bucket)
+    return DocumentPresignResponse(
+        direct_upload=True,
+        signed_url=signed_url,
+        object_key=object_key,
+        bucket=bucket,
+        max_file_size_bytes=supabase_free_cap,
+    )
+
+
+@router.post("/courses/{course_id}/documents/from-storage", response_model=DocumentOut, status_code=status.HTTP_202_ACCEPTED)
+async def register_document_from_storage(
+    course_id: str,
+    req: DocumentFromStorageRequest,
+    background_tasks: BackgroundTasks,
+    course: Course = Depends(get_user_course),
+    db: Session = Depends(get_db),
+):
+    """Register and index a PDF/TXT file already uploaded directly to Supabase Storage."""
+    if not settings.is_supabase_storage_enabled():
+        raise StudyPalException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            code="STORAGE_NOT_CONFIGURED",
+            message="Supabase Storage direct upload is not configured on this server.",
+        )
+
+    filename = req.original_filename[:250]
+    ext = filename.split(".")[-1].lower() if "." in filename else ""
+    if ext not in settings.ALLOWED_EXTENSIONS:
+        raise UnsupportedFileFormatException(ext)
+
+    bucket = req.bucket or settings.SUPABASE_STORAGE_BUCKET
+    tmp_path = settings.get_upload_path() / f"verify_{uuid.uuid4()}.{ext}"
+    try:
+        actual_bytes = await run_in_threadpool(
+            supabase_storage.download_object_to_path, req.object_key, tmp_path, bucket
+        )
+        checksum = await run_in_threadpool(compute_sha256, tmp_path)
+    finally:
+        if tmp_path.exists():
+            try:
+                tmp_path.unlink()
+            except Exception:
+                pass
+
+    if actual_bytes == 0:
+        supabase_storage.delete_object(req.object_key, bucket=bucket)
+        raise StudyPalException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            code="EMPTY_FILE",
+            message="Uploaded file is empty.",
+        )
+
+    existing = db.query(Document).filter(
+        Document.course_id == course.id,
+        Document.content_checksum == checksum,
+    ).first()
+    if existing:
+        if existing.processing_status == "failed":
+            old_sb = supabase_storage.parse_storage_ref(existing.storage_identifier)
+            if old_sb:
+                supabase_storage.delete_object(old_sb[1], bucket=old_sb[0])
+            db.delete(existing)
+            db.commit()
+        else:
+            supabase_storage.delete_object(req.object_key, bucket=bucket)
+            raise StudyPalException(
+                status_code=status.HTTP_409_CONFLICT,
+                code="DUPLICATE_DOCUMENT",
+                message=f"This document has already been uploaded to this course ('{existing.original_filename}').",
+            )
+
+    document = Document(
+        course_id=course.id,
+        original_filename=filename,
+        storage_identifier=f"sb://{bucket}/{req.object_key}",
+        file_type=ext,
+        file_size_bytes=actual_bytes,
+        content_checksum=checksum,
+        processing_status="pending",
+        processing_stage="Queued for processing...",
+        progress_pct=0,
+    )
+    db.add(document)
+    db.commit()
+    db.refresh(document)
+
+    if os.getenv("VERCEL") or os.getenv("VERCEL_ENV"):
+        await run_in_threadpool(process_document_pipeline, document.id)
+        db.refresh(document)
+    else:
+        background_tasks.add_task(process_document_pipeline, document.id)
+
+    return _to_document_out(document)
 
 
 @router.post("/courses/{course_id}/documents", response_model=DocumentOut, status_code=status.HTTP_202_ACCEPTED)
@@ -426,9 +569,15 @@ def download_document_file(
     document_id: str,
     db: Session = Depends(get_db),
 ):
-    """Serve the original uploaded PDF or TXT file inline from local storage or database blob."""
+    """Serve the original uploaded PDF or TXT file inline from local storage, Supabase Storage, or database blob."""
     doc = _get_document_or_404(document_id, db)
     media_type = "application/pdf" if doc.file_type == "pdf" else "text/plain"
+
+    sb_ref = supabase_storage.parse_storage_ref(doc.storage_identifier)
+    if sb_ref:
+        signed_url = supabase_storage.create_signed_download_url(sb_ref[1], bucket=sb_ref[0], expires_in=300)
+        return RedirectResponse(url=signed_url, status_code=status.HTTP_307_TEMPORARY_REDIRECT)
+
     storage_path = Path(doc.storage_identifier)
     if storage_path.exists():
         return FileResponse(
@@ -460,7 +609,10 @@ def delete_document(
     course_id = doc.course_id
 
     with get_course_lock(course_id):
-        if os.path.exists(doc.storage_identifier):
+        sb_ref = supabase_storage.parse_storage_ref(doc.storage_identifier)
+        if sb_ref:
+            supabase_storage.delete_object(sb_ref[1], bucket=sb_ref[0])
+        elif os.path.exists(doc.storage_identifier):
             try:
                 os.remove(doc.storage_identifier)
             except Exception as e:

@@ -27,6 +27,7 @@ def readiness(db: Session = Depends(get_db)):
         db_ok = False
 
     is_ephemeral = settings.is_ephemeral_serverless_sqlite()
+    sb_storage = settings.is_supabase_storage_enabled()
     return {
         "status": "ready" if db_ok else "unhealthy",
         "database_connected": db_ok,
@@ -34,4 +35,6 @@ def readiness(db: Session = Depends(get_db)):
         "retrieval_method": settings.RETRIEVAL_METHOD,
         "is_ephemeral": is_ephemeral,
         "storage_mode": "ephemeral_serverless_sqlite" if is_ephemeral else "persistent_database",
+        "supabase_storage_enabled": sb_storage,
+        "dense_embeddings_available": get_embedding_model() is not None,
     }

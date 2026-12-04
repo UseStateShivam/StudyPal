@@ -1,10 +1,10 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import { Link } from 'react-router-dom';
 import { api, getApiErrorMessage } from '../../lib/api';
 import { useCourses } from '../../context/CourseContext';
 import { DocumentItem, TopicItem, SearchResponse } from '../../types';
 import { BookReaderDrawer } from '../../components/BookReaderDrawer';
-import { Search, BookOpen, SlidersHorizontal } from 'lucide-react';
+import { Search, BookOpen, SlidersHorizontal, Loader2, Info } from 'lucide-react';
 
 function highlightMatches(text: string, query: string): React.ReactNode {
   const terms = Array.from(
@@ -32,10 +32,21 @@ function highlightMatches(text: string, query: string): React.ReactNode {
   );
 }
 
+interface SearchConfigResp {
+  default_retrieval_method: 'hybrid' | 'tfidf' | 'embedding';
+  supported_methods: string[];
+  dense_available?: boolean;
+  embedding_model?: string;
+}
+
 export const SearchPage: React.FC = () => {
   const { activeCourse } = useCourses();
+  const loadSeqRef = useRef(0);
+
   const [docs, setDocs] = useState<DocumentItem[]>([]);
   const [topics, setTopics] = useState<TopicItem[]>([]);
+  const [loadingCourseIndex, setLoadingCourseIndex] = useState(false);
+  const [denseAvailable, setDenseAvailable] = useState<boolean>(true);
 
   const [query, setQuery] = useState('');
   const [method, setMethod] = useState<'hybrid' | 'tfidf' | 'embedding'>('hybrid');
@@ -51,21 +62,42 @@ export const SearchPage: React.FC = () => {
   const [readerSnippet, setReaderSnippet] = useState<string | undefined>(undefined);
 
   useEffect(() => {
+    const seq = ++loadSeqRef.current;
+    // Immediately reset previous course state so switching courses never leaves stale index data
+    setDocs([]);
+    setTopics([]);
     setResults(null);
     setQuery('');
     setFilterDocId('');
     setError(null);
-    if (!activeCourse?.id) return;
 
+    if (!activeCourse?.id) {
+      setLoadingCourseIndex(false);
+      return;
+    }
+
+    setLoadingCourseIndex(true);
     Promise.all([
       api.get<DocumentItem[]>(`/courses/${activeCourse.id}/documents`),
       api.get<TopicItem[]>(`/courses/${activeCourse.id}/topics`),
+      api.get<SearchConfigResp>(`/courses/${activeCourse.id}/search/config`),
     ])
-      .then(([dRes, tRes]) => {
+      .then(([dRes, tRes, cfgRes]) => {
+        if (seq !== loadSeqRef.current) return;
         setDocs(dRes.data.filter((d) => d.processing_status === 'completed'));
         setTopics(tRes.data);
+        const hasDense = cfgRes.data.dense_available ?? true;
+        setDenseAvailable(hasDense);
+        if (!hasDense) {
+          setMethod('tfidf');
+        }
       })
-      .catch(console.error);
+      .catch(console.error)
+      .finally(() => {
+        if (seq === loadSeqRef.current) {
+          setLoadingCourseIndex(false);
+        }
+      });
   }, [activeCourse?.id]);
 
   const executeSearch = async (searchQuery: string) => {
@@ -92,7 +124,6 @@ export const SearchPage: React.FC = () => {
     executeSearch(query);
   };
 
-  // Derive realistic sample queries from actual book topics (never hardcoded!)
   const suggestedQueries = topics
     .slice(0, 4)
     .map((t) => {
@@ -107,12 +138,15 @@ export const SearchPage: React.FC = () => {
   return (
     <div className="space-y-6">
       <div className="pb-5 border-b border-hairline">
-        <p className="text-xs font-mono uppercase tracking-wider text-ink-subtle">Passage Retrieval</p>
+        <p className="text-xs font-mono uppercase tracking-wider text-ink-subtle">
+          Information Retrieval · Zero-Hallucination Passage Search
+        </p>
         <h1 className="font-serif text-3xl font-medium text-ink tracking-tight mt-1">
-          Search Your Books &amp; Notes
+          {activeCourse ? `${activeCourse.name} — Search Content` : 'Search Content'}
         </h1>
-        <p className="text-sm text-ink-muted mt-1">
-          Retrieves exact, verifiable excerpts from uploaded material with page citations — zero generated text.
+        <p className="text-sm text-ink-muted mt-1 max-w-2xl">
+          Queries retrieve exact verbatim excerpts from uploaded PDFs ranked by cosine similarity with page-level
+          citations—never synthesized or paraphrased by a generative model.
         </p>
       </div>
 
@@ -120,17 +154,27 @@ export const SearchPage: React.FC = () => {
         <div className="bg-surface border border-hairline rounded-lg p-10 text-center text-sm text-ink-subtle">
           Create or select a course first.
         </div>
+      ) : loadingCourseIndex ? (
+        <div className="bg-surface border border-hairline rounded-lg p-12 text-center space-y-2.5">
+          <Loader2 className="w-6 h-6 animate-spin text-cobalt-700 mx-auto" />
+          <p className="text-sm font-semibold text-ink">
+            Loading search index for "{activeCourse.name}"...
+          </p>
+          <p className="text-xs text-ink-subtle">
+            Checking indexed documents, topic terms, and retrieval configuration.
+          </p>
+        </div>
       ) : docs.length === 0 ? (
         <div className="bg-surface border border-hairline rounded-lg p-10 text-center space-y-3">
-          <p className="text-sm font-medium text-ink">No indexed documents available in this course yet</p>
+          <p className="text-sm font-medium text-ink">No indexed documents available in {activeCourse.name}</p>
           <p className="text-xs text-ink-subtle">
-            Upload a PDF book or lecture notes in the Library to search across its pages.
+            Upload a PDF or lecture notes in Courses &amp; PDFs to search across its passages.
           </p>
           <Link
             to="/courses"
             className="inline-flex items-center px-3.5 py-2 bg-cobalt-700 text-white text-xs font-semibold rounded-md hover:bg-cobalt-800"
           >
-            Go to Library
+            Go to Courses &amp; PDFs
           </Link>
         </div>
       ) : (
@@ -145,22 +189,23 @@ export const SearchPage: React.FC = () => {
                     type="text"
                     value={query}
                     onChange={(e) => setQuery(e.target.value)}
-                    placeholder="Ask a question or search a concept in your book..."
+                    placeholder="Enter concept keywords or a topic phrase from your course..."
                     className="w-full pl-10 pr-4 py-2.5 bg-paper border border-hairline rounded-md text-ink placeholder-ink-subtle text-sm focus:border-cobalt-600 focus:bg-surface focus:outline-none"
                   />
                 </div>
                 <button
                   type="submit"
                   disabled={loading || !query.trim()}
-                  className="px-5 py-2.5 bg-cobalt-700 hover:bg-cobalt-800 text-white font-semibold text-sm rounded-md transition disabled:opacity-50 shrink-0"
+                  className="inline-flex items-center justify-center gap-2 px-5 py-2.5 bg-cobalt-700 hover:bg-cobalt-800 text-white font-semibold text-sm rounded-md transition disabled:opacity-50 shrink-0"
                 >
-                  {loading ? 'Searching...' : 'Search'}
+                  {loading && <Loader2 className="w-4 h-4 animate-spin" />}
+                  {loading ? 'Retrieving...' : 'Search'}
                 </button>
               </div>
 
               {suggestedQueries.length > 0 && (
                 <div className="flex flex-wrap items-center gap-2 text-xs">
-                  <span className="text-ink-subtle">From this book:</span>
+                  <span className="text-ink-subtle">Suggested terms from this course:</span>
                   {suggestedQueries.map((sq, idx) => (
                     <button
                       key={idx}
@@ -180,22 +225,33 @@ export const SearchPage: React.FC = () => {
               <div className="flex flex-wrap items-center justify-between gap-4 pt-3 border-t border-hairline text-xs">
                 <div className="flex flex-wrap items-center gap-2">
                   <span className="text-ink-subtle flex items-center gap-1 mr-1">
-                    <SlidersHorizontal className="w-3.5 h-3.5" /> Mode:
+                    <SlidersHorizontal className="w-3.5 h-3.5" /> Retrieval Mode:
                   </span>
-                  {(['hybrid', 'tfidf', 'embedding'] as const).map((m) => (
-                    <button
-                      type="button"
-                      key={m}
-                      onClick={() => setMethod(m)}
-                      className={`px-2.5 py-1 rounded-md font-medium border transition ${
-                        method === m
-                          ? 'bg-cobalt-50 text-cobalt-700 border-cobalt-100'
-                          : 'bg-paper text-ink-muted border-hairline hover:text-ink'
-                      }`}
-                    >
-                      {m === 'hybrid' ? 'Hybrid (TF-IDF + Semantic)' : m === 'tfidf' ? 'Exact Keywords' : 'Semantic Meaning'}
-                    </button>
-                  ))}
+                  {(['hybrid', 'tfidf', 'embedding'] as const)
+                    .filter((m) => denseAvailable || m === 'tfidf')
+                    .map((m) => (
+                      <button
+                        type="button"
+                        key={m}
+                        onClick={() => setMethod(m)}
+                        className={`px-2.5 py-1 rounded-md font-medium border transition ${
+                          method === m
+                            ? 'bg-cobalt-50 text-cobalt-700 border-cobalt-100'
+                            : 'bg-paper text-ink-muted border-hairline hover:text-ink'
+                        }`}
+                      >
+                        {m === 'hybrid'
+                          ? 'Hybrid (TF-IDF + Semantic)'
+                          : m === 'tfidf'
+                          ? 'Lexical TF-IDF (Exact Terms)'
+                          : 'Semantic (Sentence-BERT)'}
+                      </button>
+                    ))}
+                  {!denseAvailable && (
+                    <span className="text-[11px] font-mono text-ink-subtle">
+                      (Serverless lexical mode active)
+                    </span>
+                  )}
                 </div>
 
                 <div className="flex items-center gap-3">
@@ -234,20 +290,35 @@ export const SearchPage: React.FC = () => {
             </div>
           )}
 
+          {/* Active Search Progress Indicator */}
+          {loading && (
+            <div className="bg-surface border border-hairline rounded-lg p-8 text-center space-y-2">
+              <Loader2 className="w-5 h-5 animate-spin text-cobalt-700 mx-auto" />
+              <p className="text-sm font-medium text-ink">
+                Ranking passages across {docs.length} document{docs.length === 1 ? '' : 's'}...
+              </p>
+              <p className="text-xs text-ink-subtle">
+                Computing {method === 'tfidf' ? 'TF-IDF n-gram cosine similarity' : 'hybrid similarity scores'} and
+                diversifying top-{topK} excerpts by page.
+              </p>
+            </div>
+          )}
+
           {/* Results */}
-          {results && (
+          {!loading && results && (
             <div className="space-y-4">
               <div className="flex items-center justify-between text-xs text-ink-subtle">
                 <span>
-                  Showing <strong className="text-ink font-mono">{results.total_results}</strong> passages for{' '}
+                  Retrieved <strong className="text-ink font-mono">{results.total_results}</strong> passages for{' '}
                   <span className="italic text-ink">"{results.query}"</span>
                 </span>
-                <span className="font-mono uppercase">Mode: {results.retrieval_method_used}</span>
+                <span className="font-mono uppercase">Method: {results.retrieval_method_used}</span>
               </div>
 
               {results.results.length === 0 ? (
                 <div className="bg-surface border border-hairline rounded-lg p-10 text-center text-sm text-ink-subtle">
-                  No direct matches found. Try switching to <strong>Hybrid</strong> or <strong>Semantic Meaning</strong> mode, or broaden your keywords.
+                  No matching passages found for "{results.query}". Try using specific keywords present in the document
+                  or clicking one of the suggested course terms above.
                 </div>
               ) : (
                 <div className="space-y-3">
@@ -275,11 +346,11 @@ export const SearchPage: React.FC = () => {
                         </div>
 
                         <span className="font-mono text-xs text-ink-subtle tabular-nums">
-                          Score {item.similarity_score.toFixed(3)}
+                          Cosine {item.similarity_score.toFixed(3)}
                         </span>
                       </div>
 
-                      <blockquote className="font-serif text-[16px] leading-[1.7] text-ink bg-paper/70 p-4 rounded-md border-l-2 border-cobalt-700">
+                      <blockquote className="font-serif text-[16px] leading-[1.7] text-ink bg-paper/70 p-4 rounded-md border-l-2 border-cobalt-700 whitespace-pre-line">
                         {highlightMatches(item.passage, results.query)}
                       </blockquote>
 
@@ -302,6 +373,16 @@ export const SearchPage: React.FC = () => {
               )}
             </div>
           )}
+
+          <div className="p-3.5 rounded-md bg-paper border border-hairline text-xs text-ink-muted flex items-start gap-2.5">
+            <Info className="w-4 h-4 text-cobalt-700 shrink-0 mt-0.5" />
+            <div>
+              <strong className="text-ink">Retrieval Formulation:</strong> Lexical ranking uses unigram + bigram{' '}
+              <span className="font-mono">TF-IDF</span> cosine similarity with sublinear term scaling. When dense
+              Sentence-BERT (<span className="font-mono">all-MiniLM-L6-v2</span>) is enabled, hybrid ranking fuses
+              both channels via <span className="font-mono">0.5 · norm(TF-IDF) + 0.5 · norm(Dense)</span>.
+            </div>
+          </div>
         </>
       )}
 

@@ -1,5 +1,6 @@
 import React, { useEffect, useState, useCallback, useRef } from 'react';
 import { Link, useSearchParams } from 'react-router-dom';
+import axios from 'axios';
 import { api, getApiErrorMessage } from '../../lib/api';
 import { useCourses } from '../../context/CourseContext';
 import { Course, DocumentItem } from '../../types';
@@ -19,14 +20,26 @@ import {
   BookOpen,
   ArrowRight,
   Layers,
+  Loader2,
+  Info,
 } from 'lucide-react';
+
+interface PresignResp {
+  direct_upload: boolean;
+  signed_url?: string;
+  object_key?: string;
+  bucket?: string;
+  max_file_size_bytes: number;
+}
 
 export const CoursesPage: React.FC = () => {
   const { courses, activeCourse, setActiveCourseId, refreshCourses } = useCourses();
   const [searchParams, setSearchParams] = useSearchParams();
   const newCourseInputRef = useRef<HTMLInputElement>(null);
+  const loadSeqRef = useRef(0);
 
   const [documents, setDocuments] = useState<DocumentItem[]>([]);
+  const [loadingDocs, setLoadingDocs] = useState(false);
   const [newCourseName, setNewCourseName] = useState('');
   const [newCourseDesc, setNewCourseDesc] = useState('');
   const [courseActionError, setCourseActionError] = useState<string | null>(null);
@@ -36,11 +49,13 @@ export const CoursesPage: React.FC = () => {
   const [editCourseName, setEditCourseName] = useState('');
   const [confirmDeleteCourseId, setConfirmDeleteCourseId] = useState<string | null>(null);
 
-  // Multi-file upload & polling state
+  // Multi-file upload & multi-phase indexing UX
   const [isUploading, setIsUploading] = useState(false);
+  const [uploadPhase, setUploadPhase] = useState<'transfer' | 'indexing'>('transfer');
   const [uploadPct, setUploadPct] = useState(0);
   const [uploadFilename, setUploadFilename] = useState<string | null>(null);
   const [uploadQueuePos, setUploadQueuePos] = useState<{ current: number; total: number } | null>(null);
+  const [indexingElapsedSec, setIndexingElapsedSec] = useState(0);
   const [uploadError, setUploadError] = useState<string | null>(null);
   const [isDragging, setIsDragging] = useState(false);
   const [confirmDeleteDocId, setConfirmDeleteDocId] = useState<string | null>(null);
@@ -55,20 +70,41 @@ export const CoursesPage: React.FC = () => {
     }
   }, [searchParams, setSearchParams]);
 
+  // Live elapsed timer during Step 2 (server-side NLP extraction/indexing after 100% transfer)
+  useEffect(() => {
+    if (!isUploading || uploadPhase !== 'indexing') {
+      setIndexingElapsedSec(0);
+      return;
+    }
+    const start = Date.now();
+    const timer = setInterval(() => {
+      setIndexingElapsedSec(Math.floor((Date.now() - start) / 1000));
+    }, 500);
+    return () => clearInterval(timer);
+  }, [isUploading, uploadPhase]);
+
   const loadDocuments = useCallback(async (courseId: string) => {
+    const seq = ++loadSeqRef.current;
+    setLoadingDocs(true);
     try {
       const res = await api.get<DocumentItem[]>(`/courses/${courseId}/documents`);
-      setDocuments(res.data);
+      if (seq === loadSeqRef.current) {
+        setDocuments(res.data);
+      }
     } catch (e) {
       console.error(e);
+    } finally {
+      if (seq === loadSeqRef.current) {
+        setLoadingDocs(false);
+      }
     }
   }, []);
 
   useEffect(() => {
+    setDocuments([]);
+    setUploadError(null);
     if (activeCourse?.id) {
       loadDocuments(activeCourse.id);
-    } else {
-      setDocuments([]);
     }
   }, [activeCourse?.id, loadDocuments]);
 
@@ -146,22 +182,71 @@ export const CoursesPage: React.FC = () => {
     try {
       for (let i = 0; i < files.length; i++) {
         const file = files[i];
+        setUploadPhase('transfer');
         setUploadPct(0);
         setUploadFilename(file.name);
         setUploadQueuePos(files.length > 1 ? { current: i + 1, total: files.length } : null);
 
-        const formData = new FormData();
-        formData.append('file', file);
-
         try {
-          await api.post(`/courses/${activeCourse.id}/documents`, formData, {
-            headers: { 'Content-Type': 'multipart/form-data' },
-            onUploadProgress: (evt) => {
-              if (evt.total) {
-                setUploadPct(Math.round((evt.loaded / evt.total) * 100));
-              }
-            },
-          });
+          // 1. Check if direct Supabase Storage signed upload is enabled (lifts Vercel 4.5 MB limit to 50 MB)
+          let usedDirect = false;
+          try {
+            const presignRes = await api.post<PresignResp>(
+              `/courses/${activeCourse.id}/documents/presign`,
+              { filename: file.name, file_size_bytes: file.size }
+            );
+            if (presignRes.data.direct_upload && presignRes.data.signed_url && presignRes.data.object_key) {
+              usedDirect = true;
+              const contentType =
+                file.name.toLowerCase().endsWith('.pdf') ? 'application/pdf' : 'text/plain';
+              await axios.put(presignRes.data.signed_url, file, {
+                headers: { 'Content-Type': contentType },
+                onUploadProgress: (evt) => {
+                  if (evt.total) {
+                    const pct = Math.round((evt.loaded / evt.total) * 100);
+                    setUploadPct(pct);
+                    if (pct >= 100) {
+                      setUploadPhase('indexing');
+                    }
+                  }
+                },
+              });
+              setUploadPct(100);
+              setUploadPhase('indexing');
+              await api.post(`/courses/${activeCourse.id}/documents/from-storage`, {
+                original_filename: file.name,
+                object_key: presignRes.data.object_key,
+                bucket: presignRes.data.bucket,
+                file_size_bytes: file.size,
+              });
+            }
+          } catch (directErr) {
+            // If presign itself failed with validation (e.g. > 50 MB / unsupported ext), surface it; otherwise fall back
+            const status = (directErr as { response?: { status?: number } })?.response?.status;
+            if (status === 400 || status === 413) {
+              throw directErr;
+            }
+            if (usedDirect) {
+              throw directErr;
+            }
+          }
+
+          if (!usedDirect) {
+            const formData = new FormData();
+            formData.append('file', file);
+            await api.post(`/courses/${activeCourse.id}/documents`, formData, {
+              headers: { 'Content-Type': 'multipart/form-data' },
+              onUploadProgress: (evt) => {
+                if (evt.total) {
+                  const pct = Math.round((evt.loaded / evt.total) * 100);
+                  setUploadPct(pct);
+                  if (pct >= 100) {
+                    setUploadPhase('indexing');
+                  }
+                }
+              },
+            });
+          }
         } catch (err) {
           errors.push(`${file.name}: ${getApiErrorMessage(err, 'Upload failed')}`);
         }
@@ -174,6 +259,7 @@ export const CoursesPage: React.FC = () => {
       await refreshCourses(activeCourse.id);
     } finally {
       setIsUploading(false);
+      setUploadPhase('transfer');
       setUploadPct(0);
       setUploadFilename(null);
       setUploadQueuePos(null);
@@ -229,13 +315,16 @@ export const CoursesPage: React.FC = () => {
   return (
     <div className="space-y-6">
       <div className="pb-5 border-b border-hairline">
-        <p className="text-xs font-mono uppercase tracking-wider text-ink-subtle">Courses &amp; Uploads</p>
+        <p className="text-xs font-mono uppercase tracking-wider text-ink-subtle">
+          Step 1 · Course Registry &amp; Document Ingestion
+        </p>
         <h1 className="font-serif text-3xl font-medium text-ink tracking-tight mt-1">
-          Select or Create a Course &amp; Upload PDFs
+          Course Materials &amp; PDF Indexing Pipeline
         </h1>
-        <p className="text-sm text-ink-muted mt-1">
-          Create or select a course on the left, then upload one or multiple PDF / TXT study files.
-          StudyPal extracts topics, organizes content under each topic, and generates practice quizzes automatically.
+        <p className="text-sm text-ink-muted mt-1 max-w-3xl">
+          Create or select a course on the left, then upload selectable-text PDF or TXT study materials.
+          Every uploaded document passes through page-preserving text extraction, 200-word overlapping passage
+          segmentation, K-Means++ topic clustering, and deterministic MCQ generation.
         </p>
       </div>
 
@@ -263,7 +352,7 @@ export const CoursesPage: React.FC = () => {
                 className="w-full px-3 py-2 bg-paper border border-hairline rounded-md text-ink placeholder-ink-subtle text-sm focus:border-cobalt-600 focus:bg-surface focus:outline-none"
               />
               <textarea
-                placeholder="Optional description or textbook title"
+                placeholder="Optional academic scope or textbook reference"
                 rows={2}
                 value={newCourseDesc}
                 onChange={(e) => setNewCourseDesc(e.target.value)}
@@ -280,7 +369,7 @@ export const CoursesPage: React.FC = () => {
 
           <div className="bg-surface border border-hairline rounded-lg overflow-hidden">
             <div className="px-5 py-3 border-b border-hairline bg-rail/50 text-xs font-semibold uppercase tracking-wider text-ink-subtle">
-              Your Courses ({courses.length})
+              Registered Courses ({courses.length})
             </div>
             {courses.length === 0 ? (
               <div className="p-5 text-xs text-ink-subtle">No courses yet. Create one above.</div>
@@ -393,7 +482,7 @@ export const CoursesPage: React.FC = () => {
         <div className="lg:col-span-8">
           {!activeCourse ? (
             <div className="bg-surface border border-hairline rounded-lg p-12 text-center text-sm text-ink-subtle">
-              Select or create a course on the left to upload PDFs and extract topics.
+              Select or create a course on the left to upload PDFs and run the extraction pipeline.
             </div>
           ) : (
             <div className="bg-surface border border-hairline rounded-lg p-6 space-y-6">
@@ -401,7 +490,7 @@ export const CoursesPage: React.FC = () => {
                 <div>
                   <h2 className="font-serif text-xl font-medium text-ink">{activeCourse.name}</h2>
                   <p className="text-xs text-ink-subtle mt-0.5">
-                    {activeCourse.description || 'Upload one or multiple PDF / TXT files below.'}
+                    {activeCourse.description || 'Upload one or multiple PDF / TXT course documents below.'}
                   </p>
                 </div>
 
@@ -412,7 +501,7 @@ export const CoursesPage: React.FC = () => {
                       className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold border border-hairline rounded-md bg-paper hover:bg-rail text-ink transition"
                     >
                       <Layers className="w-3.5 h-3.5 text-cobalt-700" />
-                      View Extracted Topics
+                      Extracted Topics
                     </Link>
                     <Link
                       to="/quiz"
@@ -424,7 +513,7 @@ export const CoursesPage: React.FC = () => {
                 )}
               </div>
 
-              {/* Dropzone */}
+              {/* Dropzone with 2-phase Upload + Indexing Pipeline Progress */}
               <label
                 onDragOver={(e) => {
                   e.preventDefault();
@@ -432,36 +521,69 @@ export const CoursesPage: React.FC = () => {
                 }}
                 onDragLeave={() => setIsDragging(false)}
                 onDrop={handleDrop}
-                className={`block border-2 border-dashed rounded-lg p-7 text-center cursor-pointer transition ${
+                className={`block border-2 border-dashed rounded-lg p-6 text-center cursor-pointer transition ${
                   isDragging
                     ? 'border-cobalt-600 bg-cobalt-50/50'
                     : 'border-hairline bg-paper/60 hover:border-cobalt-600/60 hover:bg-paper'
-                } ${isUploading ? 'pointer-events-none opacity-75' : ''}`}
+                } ${isUploading ? 'pointer-events-none' : ''}`}
               >
-                <Upload className="w-6 h-6 text-cobalt-700 mx-auto mb-2.5" />
                 {isUploading ? (
-                  <div className="max-w-sm mx-auto space-y-2">
-                    <p className="text-sm font-medium text-ink">
-                      {uploadQueuePos
-                        ? `Uploading (${uploadQueuePos.current} of ${uploadQueuePos.total}): ${uploadFilename}`
-                        : `Uploading ${uploadFilename}`}{' '}
-                      ({uploadPct}%)
-                    </p>
-                    <div className="w-full h-2 bg-rail rounded-full overflow-hidden">
-                      <div
-                        className="h-full bg-cobalt-700 transition-all duration-150"
-                        style={{ width: `${uploadPct}%` }}
-                      />
-                    </div>
+                  <div className="max-w-md mx-auto space-y-3 text-left">
+                    {uploadPhase === 'transfer' ? (
+                      <>
+                        <div className="flex items-center justify-between text-xs font-semibold text-ink">
+                          <span className="inline-flex items-center gap-2 truncate">
+                            <Loader2 className="w-4 h-4 animate-spin text-cobalt-700 shrink-0" />
+                            <span>
+                              Step 1/2 · Transferring{' '}
+                              {uploadQueuePos ? `(${uploadQueuePos.current} of ${uploadQueuePos.total}) ` : ''}
+                              {uploadFilename}
+                            </span>
+                          </span>
+                          <span className="font-mono text-cobalt-700 shrink-0">{uploadPct}%</span>
+                        </div>
+                        <div className="w-full h-2 bg-rail rounded-full overflow-hidden">
+                          <div
+                            className="h-full bg-cobalt-700 transition-all duration-150"
+                            style={{ width: `${Math.max(4, uploadPct)}%` }}
+                          />
+                        </div>
+                        <p className="text-[11px] text-ink-subtle">
+                          Sending document bytes securely. NLP extraction begins automatically once transfer finishes.
+                        </p>
+                      </>
+                    ) : (
+                      <div className="p-3.5 rounded-md bg-cobalt-50/80 border border-cobalt-100 space-y-2.5">
+                        <div className="flex items-center justify-between text-xs font-semibold text-cobalt-900">
+                          <span className="inline-flex items-center gap-2 truncate">
+                            <Loader2 className="w-4 h-4 animate-spin text-cobalt-700 shrink-0" />
+                            <span>Step 2/2 · Processing &amp; Indexing {uploadFilename}</span>
+                          </span>
+                          <span className="font-mono text-cobalt-700 shrink-0">
+                            {indexingElapsedSec}s elapsed
+                          </span>
+                        </div>
+                        <div className="w-full h-1.5 bg-cobalt-100 rounded-full overflow-hidden">
+                          <div className="h-full bg-cobalt-700 w-2/3 animate-pulse rounded-full" />
+                        </div>
+                        <ul className="grid grid-cols-1 sm:grid-cols-2 gap-1 text-[11px] text-cobalt-900">
+                          <li>1. Extracting page text &amp; TOC (PyMuPDF)</li>
+                          <li>2. Segmenting 200-word overlapping chunks</li>
+                          <li>3. Running K-Means++ topic discovery</li>
+                          <li>4. Synthesizing book-grounded MCQs</li>
+                        </ul>
+                      </div>
+                    )}
                   </div>
                 ) : (
                   <>
+                    <Upload className="w-6 h-6 text-cobalt-700 mx-auto mb-2.5" />
                     <p className="text-sm font-medium text-ink">
                       Drop one or multiple PDF books / notes here, or click to browse
                     </p>
                     <p className="text-xs text-ink-subtle mt-1">
-                      Select multiple <span className="font-mono">.pdf</span> or{' '}
-                      <span className="font-mono">.txt</span> files at once (up to 150 MB each)
+                      Accepts selectable-text <span className="font-mono">.pdf</span> and{' '}
+                      <span className="font-mono">.txt</span> files (multiple selection supported)
                     </p>
                   </>
                 )}
@@ -489,11 +611,11 @@ export const CoursesPage: React.FC = () => {
                     <CheckCircle2 className="w-4 h-4 text-emerald-700 shrink-0 mt-0.5" />
                     <div className="text-xs text-emerald-950">
                       <p className="font-semibold">
-                        Extraction complete: {activeCourse.topic_count} topics &amp;{' '}
-                        {activeCourse.question_count ?? 0} quiz questions ready
+                        Indexing complete: {activeCourse.topic_count} topics &amp;{' '}
+                        {activeCourse.question_count ?? 0} verifiable quiz questions ready
                       </p>
                       <p className="text-emerald-800 mt-0.5">
-                        Inspect each extracted topic and its source content, or jump straight into your quiz.
+                        Inspect extracted topic clusters and source passages, or evaluate mastery with a quiz.
                       </p>
                     </div>
                   </div>
@@ -517,10 +639,15 @@ export const CoursesPage: React.FC = () => {
               {/* Documents Shelf */}
               <div className="space-y-3">
                 <h3 className="text-xs font-semibold uppercase tracking-wider text-ink-subtle">
-                  Course Documents ({documents.length})
+                  Indexed Course Documents ({loadingDocs ? '...' : documents.length})
                 </h3>
 
-                {documents.length === 0 ? (
+                {loadingDocs ? (
+                  <div className="py-10 px-4 border border-hairline rounded-md bg-paper/50 text-xs text-ink-muted flex items-center justify-center gap-2">
+                    <Loader2 className="w-4 h-4 animate-spin text-cobalt-700" />
+                    <span>Fetching indexed documents for "{activeCourse.name}"...</span>
+                  </div>
+                ) : documents.length === 0 ? (
                   <div className="py-10 text-center border border-hairline rounded-md bg-paper/50 text-sm text-ink-subtle">
                     No files uploaded to this course yet.
                   </div>
@@ -642,6 +769,17 @@ export const CoursesPage: React.FC = () => {
                     ))}
                   </div>
                 )}
+              </div>
+
+              {/* Academic Methodology Footnote */}
+              <div className="p-3.5 rounded-md bg-paper border border-hairline text-xs text-ink-muted flex items-start gap-2.5">
+                <Info className="w-4 h-4 text-cobalt-700 shrink-0 mt-0.5" />
+                <div>
+                  <strong className="text-ink">Ingestion Methodology:</strong> Documents are parsed via{' '}
+                  <span className="font-mono">PyMuPDF</span> with layout-ordered block reading and header/footer
+                  stripping, segmented into ~200-word overlapping passages (<span className="font-mono">30-word</span>{' '}
+                  context window), and stored with page-level provenance for zero-hallucination retrieval.
+                </div>
               </div>
             </div>
           )}

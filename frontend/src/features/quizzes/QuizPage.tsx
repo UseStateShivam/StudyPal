@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useCallback } from 'react';
+import React, { useState, useEffect, useCallback, useRef } from 'react';
 import { Link, useSearchParams } from 'react-router-dom';
 import { api, getApiErrorMessage } from '../../lib/api';
 import { useCourses } from '../../context/CourseContext';
@@ -10,7 +10,17 @@ import {
   QuizHistoryItem,
   QuizGenerateResult,
 } from '../../types';
-import { CheckCircle2, XCircle, ArrowRight, RotateCcw, RefreshCw, Clock, Layers } from 'lucide-react';
+import {
+  CheckCircle2,
+  XCircle,
+  ArrowRight,
+  RotateCcw,
+  RefreshCw,
+  Clock,
+  Layers,
+  Loader2,
+  Info,
+} from 'lucide-react';
 
 const OPTION_LETTERS = ['A', 'B', 'C', 'D', 'E', 'F'];
 
@@ -18,6 +28,7 @@ export const QuizPage: React.FC = () => {
   const { activeCourse, refreshCourses } = useCourses();
   const [searchParams] = useSearchParams();
   const urlTopicId = searchParams.get('topicId') || '';
+  const loadSeqRef = useRef(0);
 
   const [topics, setTopics] = useState<TopicItem[]>([]);
   const [docs, setDocs] = useState<DocumentItem[]>([]);
@@ -51,30 +62,42 @@ export const QuizPage: React.FC = () => {
     }
   }, [urlTopicId]);
 
-  const loadQuizSetupData = useCallback(async (courseId: string) => {
-    setLoadingSetup(true);
-    try {
-      const [tRes, hRes, dRes] = await Promise.all([
-        api.get<TopicItem[]>(`/courses/${courseId}/topics`),
-        api.get<QuizHistoryItem[]>(`/courses/${courseId}/quiz-history`),
-        api.get<DocumentItem[]>(`/courses/${courseId}/documents`),
-      ]);
-      setTopics(tRes.data);
-      setHistory(hRes.data);
-      setDocs(dRes.data);
-      if (urlTopicId && tRes.data.some((t) => t.id === urlTopicId)) {
-        setSelectedTopicId(urlTopicId);
-      } else {
-        setSelectedTopicId((prev) => (tRes.data.some((t) => t.id === prev) ? prev : ''));
+  const loadQuizSetupData = useCallback(
+    async (courseId: string) => {
+      const seq = ++loadSeqRef.current;
+      setLoadingSetup(true);
+      try {
+        const [tRes, hRes, dRes] = await Promise.all([
+          api.get<TopicItem[]>(`/courses/${courseId}/topics`),
+          api.get<QuizHistoryItem[]>(`/courses/${courseId}/quiz-history`),
+          api.get<DocumentItem[]>(`/courses/${courseId}/documents`),
+        ]);
+        if (seq !== loadSeqRef.current) return;
+
+        setTopics(tRes.data);
+        setHistory(hRes.data);
+        setDocs(dRes.data);
+        if (urlTopicId && tRes.data.some((t) => t.id === urlTopicId)) {
+          setSelectedTopicId(urlTopicId);
+        } else {
+          setSelectedTopicId((prev) => (tRes.data.some((t) => t.id === prev) ? prev : ''));
+        }
+      } catch (e) {
+        console.error(e);
+      } finally {
+        if (seq === loadSeqRef.current) {
+          setLoadingSetup(false);
+        }
       }
-    } catch (e) {
-      console.error(e);
-    } finally {
-      setLoadingSetup(false);
-    }
-  }, [urlTopicId]);
+    },
+    [urlTopicId]
+  );
 
   useEffect(() => {
+    // Clear stale previous-course state immediately when switching courses
+    setTopics([]);
+    setDocs([]);
+    setHistory([]);
     setSession(null);
     setIsCompleted(false);
     setScoreSummary(null);
@@ -83,9 +106,8 @@ export const QuizPage: React.FC = () => {
     if (activeCourse?.id) {
       loadQuizSetupData(activeCourse.id);
     } else {
-      setTopics([]);
-      setDocs([]);
-      setHistory([]);
+      loadSeqRef.current++;
+      setLoadingSetup(false);
     }
   }, [activeCourse?.id, loadQuizSetupData]);
 
@@ -93,7 +115,6 @@ export const QuizPage: React.FC = () => {
     (d) => d.processing_status === 'pending' || d.processing_status === 'processing'
   );
 
-  // Auto-poll if any document is still being indexed in background
   useEffect(() => {
     if (!activeCourse?.id || !hasBusyDocs) return;
     const timer = setInterval(async () => {
@@ -125,7 +146,7 @@ export const QuizPage: React.FC = () => {
         questions_per_topic: 6,
       });
       setNotice(
-        `Added ${res.data.generated_count} new book-grounded questions (${res.data.total_active_questions} total active).`
+        `Extracted ${res.data.generated_count} additional MCQs from source passages (${res.data.total_active_questions} active questions in course bank).`
       );
       await loadQuizSetupData(activeCourse.id);
       await refreshCourses(activeCourse.id);
@@ -212,19 +233,21 @@ export const QuizPage: React.FC = () => {
       <div className="max-w-2xl mx-auto py-8">
         <div className="bg-surface border border-hairline rounded-lg p-8 space-y-6">
           <div className="pb-5 border-b border-hairline">
-            <p className="text-xs font-mono uppercase tracking-wider text-ink-subtle">Session Complete</p>
+            <p className="text-xs font-mono uppercase tracking-wider text-ink-subtle">
+              Assessment Complete · BKT Posterior Updated
+            </p>
             <h1 className="font-serif text-3xl font-medium text-ink mt-1">
-              You scored {scoreSummary.correct} of {scoreSummary.total} ({scoreSummary.scorePct.toFixed(0)}%)
+              Score: {scoreSummary.correct} / {scoreSummary.total} ({scoreSummary.scorePct.toFixed(0)}%)
             </h1>
             <p className="text-sm text-ink-muted mt-1">
-              Bayesian Knowledge Tracing mastery probabilities have been updated for all practiced topics.
+              Bayesian Knowledge Tracing mastery probabilities have been updated from your observed responses.
             </p>
           </div>
 
           {Object.keys(scoreSummary.topicUpdates).length > 0 && (
             <div className="space-y-2.5">
               <h2 className="text-xs font-semibold uppercase tracking-wider text-ink-subtle">
-                Updated Topic Mastery
+                Updated Topic Mastery Estimates
               </h2>
               <div className="divide-y divide-hairline border border-hairline rounded-md">
                 {Object.entries(scoreSummary.topicUpdates).map(([tid, val]) => {
@@ -361,7 +384,7 @@ export const QuizPage: React.FC = () => {
               <div className="flex items-center justify-between font-semibold">
                 <span>{answerResult.feedback}</span>
                 <span className="font-mono">
-                  Topic Mastery: {(answerResult.updated_mastery_probability * 100).toFixed(1)}%
+                  Updated BKT Mastery: {(answerResult.updated_mastery_probability * 100).toFixed(1)}%
                 </span>
               </div>
               {answerResult.explanation && (
@@ -386,7 +409,7 @@ export const QuizPage: React.FC = () => {
                 disabled={selectedOption === null || submittingAnswer}
                 className="px-5 py-2 bg-cobalt-700 hover:bg-cobalt-800 text-white font-semibold text-sm rounded-md transition disabled:opacity-40"
               >
-                {submittingAnswer ? 'Checking...' : 'Check Answer'}
+                {submittingAnswer ? 'Evaluating...' : 'Check Answer'}
               </button>
             ) : (
               <button
@@ -411,33 +434,31 @@ export const QuizPage: React.FC = () => {
 
   // Setup & History View
   const hasReadyDocs = docs.some((d) => d.processing_status === 'completed');
-  const hasContent =
-    topics.length > 0 ||
-    hasReadyDocs ||
-    (activeCourse?.chunk_count ?? 0) > 0 ||
-    (activeCourse?.question_count ?? 0) > 0;
+  const hasContent = topics.length > 0 || hasReadyDocs;
 
   return (
     <div className="space-y-6">
       <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-4 pb-5 border-b border-hairline">
         <div>
-          <p className="text-xs font-mono uppercase tracking-wider text-ink-subtle">Self-Testing</p>
+          <p className="text-xs font-mono uppercase tracking-wider text-ink-subtle">
+            Step 3 · Formative Assessment &amp; Knowledge Tracing
+          </p>
           <h1 className="font-serif text-3xl font-medium text-ink tracking-tight mt-1">
-            Practice Quizzes from Your Course Material
+            {activeCourse ? `${activeCourse.name} — Practice Quizzes` : 'Practice Quizzes'}
           </h1>
-          <p className="text-sm text-ink-muted mt-1">
-            Questions are extracted directly from your uploaded PDFs with page citations.
-            Each answer updates your Bayesian Knowledge Tracing mastery live.
+          <p className="text-sm text-ink-muted mt-1 max-w-2xl">
+            Multiple-choice questions are deterministically extracted from your uploaded course documents with
+            exact page citations. Each answer updates topic mastery using Bayesian Knowledge Tracing (BKT).
           </p>
         </div>
 
-        {topics.length > 0 && (
+        {topics.length > 0 && !loadingSetup && (
           <Link
             to="/topics"
             className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium border border-hairline bg-surface hover:bg-rail text-ink rounded-md transition shrink-0"
           >
             <Layers className="w-3.5 h-3.5 text-cobalt-700" />
-            View Extracted Topics
+            Extracted Topics
           </Link>
         )}
       </div>
@@ -479,11 +500,19 @@ export const QuizPage: React.FC = () => {
             Go to Courses &amp; PDFs
           </Link>
         </div>
-      ) : loadingSetup && !hasContent ? (
-        <div className="py-16 text-center text-sm text-ink-subtle">Loading course quiz bank...</div>
+      ) : loadingSetup ? (
+        <div className="bg-surface border border-hairline rounded-lg p-12 text-center space-y-2.5">
+          <Loader2 className="w-6 h-6 animate-spin text-cobalt-700 mx-auto" />
+          <p className="text-sm font-semibold text-ink">
+            Loading quiz bank and attempt history for "{activeCourse.name}"...
+          </p>
+          <p className="text-xs text-ink-subtle">
+            Synchronizing topics, active questions, and prior quiz sessions from the database.
+          </p>
+        </div>
       ) : !hasContent && !hasBusyDocs ? (
         <div className="bg-surface border border-hairline rounded-lg p-10 text-center space-y-3">
-          <p className="text-sm font-medium text-ink">No indexed book or notes found in this course</p>
+          <p className="text-sm font-medium text-ink">No indexed documents found in {activeCourse.name}</p>
           <p className="text-xs text-ink-subtle">
             Upload one or more PDFs in Courses &amp; PDFs first — topics and quiz questions will be extracted automatically.
           </p>
@@ -495,122 +524,135 @@ export const QuizPage: React.FC = () => {
           </Link>
         </div>
       ) : hasContent ? (
-        <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
-          {/* Quiz Launcher */}
-          <div className="lg:col-span-6 bg-surface border border-hairline rounded-lg p-6 space-y-5">
-            <h2 className="text-base font-semibold text-ink">Configure Quiz Session</h2>
+        <>
+          <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
+            {/* Quiz Launcher */}
+            <div className="lg:col-span-6 bg-surface border border-hairline rounded-lg p-6 space-y-5">
+              <h2 className="text-base font-semibold text-ink">Configure Assessment Session</h2>
 
-            {error && (
-              <div className="p-3 bg-red-50 border border-red-200 rounded-md text-xs text-red-800">
-                {error}
-              </div>
-            )}
-            {notice && (
-              <div className="p-3 bg-cobalt-50 border border-cobalt-100 rounded-md text-xs text-cobalt-800">
-                {notice}
-              </div>
-            )}
+              {error && (
+                <div className="p-3 bg-red-50 border border-red-200 rounded-md text-xs text-red-800">
+                  {error}
+                </div>
+              )}
+              {notice && (
+                <div className="p-3 bg-cobalt-50 border border-cobalt-100 rounded-md text-xs text-cobalt-800">
+                  {notice}
+                </div>
+              )}
 
-            <div className="space-y-4">
-              <div>
-                <label htmlFor="quiz-topic-select" className="block text-xs font-medium text-ink-muted mb-1.5">
-                  Topic Scope
-                </label>
-                <select
-                  id="quiz-topic-select"
-                  value={selectedTopicId}
-                  onChange={(e) => setSelectedTopicId(e.target.value)}
-                  className="w-full px-3 py-2 bg-paper border border-hairline rounded-md text-sm text-ink focus:outline-none focus:border-cobalt-600"
-                >
-                  <option value="">All Extracted Topics (Mixed Review)</option>
-                  {topics.map((t) => (
-                    <option key={t.id} value={t.id}>
-                      {t.label} ({t.question_count ?? 0} questions)
-                    </option>
-                  ))}
-                </select>
-              </div>
+              <div className="space-y-4">
+                <div>
+                  <label htmlFor="quiz-topic-select" className="block text-xs font-medium text-ink-muted mb-1.5">
+                    Topic Scope
+                  </label>
+                  <select
+                    id="quiz-topic-select"
+                    value={selectedTopicId}
+                    onChange={(e) => setSelectedTopicId(e.target.value)}
+                    className="w-full px-3 py-2 bg-paper border border-hairline rounded-md text-sm text-ink focus:outline-none focus:border-cobalt-600"
+                  >
+                    <option value="">All Extracted Topics (Mixed Review)</option>
+                    {topics.map((t) => (
+                      <option key={t.id} value={t.id}>
+                        {t.label} ({t.question_count ?? 0} questions)
+                      </option>
+                    ))}
+                  </select>
+                </div>
 
-              <div>
-                <label className="block text-xs font-medium text-ink-muted mb-1.5">
-                  Number of Questions
-                </label>
-                <div className="flex gap-2">
-                  {[5, 10, 15].map((n) => (
-                    <button
-                      key={n}
-                      type="button"
-                      onClick={() => setQuestionCount(n)}
-                      className={`px-4 py-1.5 rounded-md text-xs font-mono font-semibold border transition ${
-                        questionCount === n
-                          ? 'bg-cobalt-700 text-white border-cobalt-700'
-                          : 'bg-paper text-ink-muted border-hairline hover:text-ink'
-                      }`}
-                    >
-                      {n} Qs
-                    </button>
-                  ))}
+                <div>
+                  <label className="block text-xs font-medium text-ink-muted mb-1.5">
+                    Number of Questions
+                  </label>
+                  <div className="flex gap-2">
+                    {[5, 10, 15].map((n) => (
+                      <button
+                        key={n}
+                        type="button"
+                        onClick={() => setQuestionCount(n)}
+                        className={`px-4 py-1.5 rounded-md text-xs font-mono font-semibold border transition ${
+                          questionCount === n
+                            ? 'bg-cobalt-700 text-white border-cobalt-700'
+                            : 'bg-paper text-ink-muted border-hairline hover:text-ink'
+                        }`}
+                      >
+                        {n} Qs
+                      </button>
+                    ))}
+                  </div>
                 </div>
               </div>
+
+              <div className="pt-2 flex flex-wrap items-center gap-3">
+                <button
+                  type="button"
+                  onClick={handleStartQuiz}
+                  disabled={loading}
+                  className="inline-flex items-center gap-2 px-5 py-2.5 bg-cobalt-700 hover:bg-cobalt-800 text-white text-sm font-semibold rounded-md transition disabled:opacity-50"
+                >
+                  {loading && <Loader2 className="w-4 h-4 animate-spin" />}
+                  {loading ? 'Preparing Quiz Session...' : 'Start Quiz'}
+                </button>
+
+                <button
+                  type="button"
+                  onClick={handleGenerateQuestions}
+                  disabled={generating}
+                  className="inline-flex items-center gap-1.5 px-3.5 py-2.5 border border-hairline bg-paper hover:bg-rail text-ink text-xs font-medium rounded-md transition disabled:opacity-50"
+                >
+                  <RefreshCw className={`w-3.5 h-3.5 ${generating ? 'animate-spin' : ''}`} />
+                  {generating ? 'Extracting...' : 'Generate More from PDFs'}
+                </button>
+              </div>
             </div>
 
-            <div className="pt-2 flex flex-wrap items-center gap-3">
-              <button
-                type="button"
-                onClick={handleStartQuiz}
-                disabled={loading}
-                className="px-5 py-2.5 bg-cobalt-700 hover:bg-cobalt-800 text-white text-sm font-semibold rounded-md transition disabled:opacity-50"
-              >
-                {loading ? 'Preparing Quiz...' : 'Start Quiz'}
-              </button>
+            {/* Quiz History */}
+            <div className="lg:col-span-6 bg-surface border border-hairline rounded-lg overflow-hidden">
+              <div className="px-5 py-4 border-b border-hairline">
+                <h2 className="text-base font-semibold text-ink">Recorded Quiz Sessions</h2>
+                <p className="text-xs text-ink-subtle mt-0.5">Attempt history in {activeCourse.name}</p>
+              </div>
 
-              <button
-                type="button"
-                onClick={handleGenerateQuestions}
-                disabled={generating}
-                className="inline-flex items-center gap-1.5 px-3.5 py-2.5 border border-hairline bg-paper hover:bg-rail text-ink text-xs font-medium rounded-md transition disabled:opacity-50"
-              >
-                <RefreshCw className={`w-3.5 h-3.5 ${generating ? 'animate-spin' : ''}`} />
-                {generating ? 'Extracting...' : 'Generate More from PDFs'}
-              </button>
+              {history.length === 0 ? (
+                <div className="p-8 text-center text-xs text-ink-subtle">
+                  No quizzes taken in this course yet. Start your first session on the left.
+                </div>
+              ) : (
+                <div className="divide-y divide-hairline">
+                  {history.map((h) => (
+                    <div key={h.session_id} className="px-5 py-3.5 flex items-center justify-between gap-4">
+                      <div className="min-w-0">
+                        <p className="text-sm font-medium text-ink truncate">{h.topic_label}</p>
+                        <p className="text-[11px] font-mono text-ink-subtle mt-0.5">
+                          {new Date(h.started_at).toLocaleDateString()} · {h.is_completed ? 'Completed' : 'In progress'}
+                        </p>
+                      </div>
+                      <div className="text-right shrink-0">
+                        <span className="font-mono text-sm font-semibold text-ink tabular-nums">
+                          {h.correct_answers}/{h.total_questions}
+                        </span>
+                        <span className="ml-2 font-mono text-xs text-ink-subtle">
+                          ({h.score_percentage.toFixed(0)}%)
+                        </span>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )}
             </div>
           </div>
 
-          {/* Quiz History */}
-          <div className="lg:col-span-6 bg-surface border border-hairline rounded-lg overflow-hidden">
-            <div className="px-5 py-4 border-b border-hairline">
-              <h2 className="text-base font-semibold text-ink">Recent Quiz Sessions</h2>
-              <p className="text-xs text-ink-subtle mt-0.5">Recorded attempts in {activeCourse.name}</p>
+          <div className="p-3.5 rounded-md bg-paper border border-hairline text-xs text-ink-muted flex items-start gap-2.5">
+            <Info className="w-4 h-4 text-cobalt-700 shrink-0 mt-0.5" />
+            <div>
+              <strong className="text-ink">Assessment &amp; Mastery Model:</strong> MCQs are extracted via
+              definitional pattern matching and TF-IDF contextual cloze masking (zero generative AI). Each
+              answer updates skill mastery via Bayesian Knowledge Tracing with parameters{' '}
+              <span className="font-mono">P(L0)=0.20, P(T)=0.15, P(G)=0.25, P(S)=0.10</span>.
             </div>
-
-            {history.length === 0 ? (
-              <div className="p-8 text-center text-xs text-ink-subtle">
-                No quizzes taken in this course yet. Start your first session on the left.
-              </div>
-            ) : (
-              <div className="divide-y divide-hairline">
-                {history.map((h) => (
-                  <div key={h.session_id} className="px-5 py-3.5 flex items-center justify-between gap-4">
-                    <div className="min-w-0">
-                      <p className="text-sm font-medium text-ink truncate">{h.topic_label}</p>
-                      <p className="text-[11px] font-mono text-ink-subtle mt-0.5">
-                        {new Date(h.started_at).toLocaleDateString()} · {h.is_completed ? 'Completed' : 'In progress'}
-                      </p>
-                    </div>
-                    <div className="text-right shrink-0">
-                      <span className="font-mono text-sm font-semibold text-ink tabular-nums">
-                        {h.correct_answers}/{h.total_questions}
-                      </span>
-                      <span className="ml-2 font-mono text-xs text-ink-subtle">
-                        ({h.score_percentage.toFixed(0)}%)
-                      </span>
-                    </div>
-                  </div>
-                ))}
-              </div>
-            )}
           </div>
-        </div>
+        </>
       ) : null}
     </div>
   );

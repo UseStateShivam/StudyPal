@@ -35,7 +35,7 @@ def _make_pdf_bytes(title: str, pages_paragraphs: list[list[str]]) -> bytes:
     for idx, paras in enumerate(pages_paragraphs, start=1):
         page = doc.new_page()
         toc.append([1, f"{title} Section {idx}", idx])
-        page.insert_text((54, 64), "\n\n".join(paras), fontsize=11)
+        page.insert_textbox((54, 64, 540, 740), "\n\n".join(paras), fontsize=11)
     doc.set_toc(toc)
     data = doc.tobytes()
     doc.close()
@@ -204,3 +204,69 @@ def test_postgres_url_normalization_and_blob_fallback(monkeypatch, tmp_path):
     dl = client.get(f"/api/v1/documents/{doc_id}/file")
     assert dl.status_code == 200
     assert dl.content == pdf_bytes
+
+
+def test_presign_from_storage_and_embedding_fallback(monkeypatch, tmp_path):
+    from app.services import supabase_storage
+    from app.api.v1 import search as search_router
+    from app.ml.content import retrieval as retrieval_mod
+
+    client = TestClient(app)
+    c_res = client.post("/api/v1/courses", json={"name": "Storage & Search Fallback Test"})
+    course_id = c_res.json()["id"]
+
+    # 1. Presign disabled locally when SUPABASE_SERVICE_ROLE_KEY is unset
+    monkeypatch.delenv("SUPABASE_URL", raising=False)
+    monkeypatch.delenv("SUPABASE_SERVICE_ROLE_KEY", raising=False)
+    p0 = client.post(f"/api/v1/courses/{course_id}/documents/presign", json={"filename": "notes.pdf", "file_size_bytes": 1024})
+    assert p0.status_code == 200
+    assert p0.json()["direct_upload"] is False
+
+    # 2. Presign & from-storage enabled when Supabase Storage env vars are set
+    monkeypatch.setenv("SUPABASE_URL", "https://example.supabase.co")
+    monkeypatch.setenv("SUPABASE_SERVICE_ROLE_KEY", "test_service_key")
+    pdf_bytes = _make_pdf_bytes("StorageDoc", [[
+        "Dijkstra shortest path algorithm computes minimum cost paths across weighted directed graphs with non-negative edge weights efficiently using a priority queue.",
+        "Bellman Ford handles negative edge weights by relaxing every graph edge iteratively across all vertices and detecting negative weight cycles in distributed routing protocols.",
+    ]])
+
+    monkeypatch.setattr(supabase_storage, "create_signed_upload_url", lambda object_key, bucket=None: f"https://example.supabase.co/storage/v1/object/upload/sign/studypal-docs/{object_key}?token=abc")
+    monkeypatch.setattr(supabase_storage, "download_object_to_path", lambda object_key, dest_path, bucket=None: (dest_path.parent.mkdir(parents=True, exist_ok=True), dest_path.write_bytes(pdf_bytes))[-1])
+    monkeypatch.setattr(supabase_storage, "create_signed_download_url", lambda object_key, bucket=None, expires_in=300: f"https://example.supabase.co/storage/v1/object/sign/studypal-docs/{object_key}?token=dl")
+    monkeypatch.setattr(supabase_storage, "delete_object", lambda object_key, bucket=None: None)
+
+    p1 = client.post(f"/api/v1/courses/{course_id}/documents/presign", json={"filename": "graphs.pdf", "file_size_bytes": len(pdf_bytes)})
+    assert p1.status_code == 200
+    assert p1.json()["direct_upload"] is True
+    obj_key = p1.json()["object_key"]
+
+    reg = client.post(f"/api/v1/courses/{course_id}/documents/from-storage", json={
+        "original_filename": "graphs.pdf",
+        "object_key": obj_key,
+        "bucket": "studypal-docs",
+        "file_size_bytes": len(pdf_bytes),
+    })
+    assert reg.status_code == 202
+    doc_id = reg.json()["id"]
+
+    # File redirect points to Supabase Storage signed download URL
+    dl = client.get(f"/api/v1/documents/{doc_id}/file", follow_redirects=False)
+    assert dl.status_code == 307
+    assert "token=dl" in dl.headers["location"]
+
+    # 3. Search fallback when dense embedding model is unavailable on serverless
+    monkeypatch.setattr(retrieval_mod, "get_embedding_model", lambda: None)
+    monkeypatch.setattr(search_router, "get_embedding_model", lambda: None)
+    cfg = client.get(f"/api/v1/courses/{course_id}/search/config")
+    assert cfg.status_code == 200
+    assert cfg.json()["dense_available"] is False
+
+    s_res = client.post(f"/api/v1/courses/{course_id}/search", json={
+        "query": "Dijkstra shortest path",
+        "retrieval_method": "embedding",
+        "top_k": 3,
+    })
+    assert s_res.status_code == 200
+    assert s_res.json()["retrieval_method_used"] == "tfidf"
+    assert s_res.json()["total_results"] >= 1
+    assert s_res.json()["results"][0]["similarity_score"] > 0.0

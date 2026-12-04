@@ -105,7 +105,7 @@ export const Layout: React.FC<LayoutProps> = ({ children }) => {
           </span>
           <div className="min-w-0">
             <p className="text-xs font-semibold text-ink truncate">StudyPal Engine</p>
-            <p className="text-[11px] text-ink-subtle truncate">Open Workspace · Ready</p>
+            <p className="text-[11px] text-ink-subtle truncate">Academic Study &amp; BKT Platform</p>
           </div>
         </div>
       </div>

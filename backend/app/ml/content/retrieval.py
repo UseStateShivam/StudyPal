@@ -186,8 +186,9 @@ class RetrievalEngine:
             return []
 
         n_chunks = len(chunks)
-        need_tfidf = mode in ("tfidf", "hybrid")
-        need_dense = mode in ("embedding", "hybrid")
+        dense_model_ready = get_embedding_model() is not None
+        need_dense = mode in ("embedding", "hybrid") and dense_model_ready
+        need_tfidf = mode in ("tfidf", "hybrid") or (mode == "embedding" and not dense_model_ready)
 
         vec, tfidf_matrix, dense_matrix = self._get_or_build_matrices(
             course_id=course_id,
@@ -225,7 +226,7 @@ class RetrievalEngine:
                     dense_scores = np.nan_to_num(sims.astype(np.float64), nan=0.0)
 
         # 3. Score Normalisation & Fusion
-        if mode == "tfidf" or (mode == "hybrid" and not has_dense):
+        if mode == "tfidf" or not has_dense:
             final_scores = tfidf_scores
         elif mode == "embedding":
             final_scores = dense_scores

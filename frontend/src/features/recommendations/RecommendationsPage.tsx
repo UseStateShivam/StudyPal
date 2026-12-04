@@ -1,13 +1,14 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useState, useRef } from 'react';
 import { Link } from 'react-router-dom';
 import { api } from '../../lib/api';
 import { useCourses } from '../../context/CourseContext';
 import { RecommendationResponse } from '../../types';
 import { BookReaderDrawer } from '../../components/BookReaderDrawer';
-import { BookOpen, HelpCircle, Info, CheckCircle2 } from 'lucide-react';
+import { BookOpen, HelpCircle, Info, CheckCircle2, Loader2 } from 'lucide-react';
 
 export const RecommendationsPage: React.FC = () => {
   const { activeCourse } = useCourses();
+  const loadSeqRef = useRef(0);
   const [data, setData] = useState<RecommendationResponse | null>(null);
   const [loading, setLoading] = useState(false);
 
@@ -16,16 +17,26 @@ export const RecommendationsPage: React.FC = () => {
   const [readerSnippet, setReaderSnippet] = useState<string | undefined>(undefined);
 
   useEffect(() => {
+    const seq = ++loadSeqRef.current;
+    setData(null);
     if (!activeCourse?.id) {
-      setData(null);
+      setLoading(false);
       return;
     }
     setLoading(true);
     api
       .get<RecommendationResponse>(`/courses/${activeCourse.id}/recommendations`)
-      .then((res) => setData(res.data))
+      .then((res) => {
+        if (seq === loadSeqRef.current) {
+          setData(res.data);
+        }
+      })
       .catch(console.error)
-      .finally(() => setLoading(false));
+      .finally(() => {
+        if (seq === loadSeqRef.current) {
+          setLoading(false);
+        }
+      });
   }, [activeCourse?.id]);
 
   return (
@@ -42,7 +53,15 @@ export const RecommendationsPage: React.FC = () => {
       </div>
 
       {loading ? (
-        <div className="py-16 text-center text-sm text-ink-subtle">Computing revision priorities...</div>
+        <div className="bg-surface border border-hairline rounded-lg p-12 text-center space-y-2.5">
+          <Loader2 className="w-6 h-6 animate-spin text-cobalt-700 mx-auto" />
+          <p className="text-sm font-semibold text-ink">
+            Computing revision priorities for "{activeCourse?.name}"...
+          </p>
+          <p className="text-xs text-ink-subtle">
+            Evaluating BKT mastery gaps, predicted topic weakness, and practice recency.
+          </p>
+        </div>
       ) : !data || data.recommendations.length === 0 ? (
         <div className="bg-surface border border-hairline rounded-lg p-10 text-center space-y-3">
           <p className="text-sm font-medium text-ink">No revision plan available yet</p>
@@ -170,6 +189,16 @@ export const RecommendationsPage: React.FC = () => {
                 </div>
               </article>
             ))}
+          </div>
+
+          <div className="p-3.5 rounded-md bg-paper border border-hairline text-xs text-ink-muted flex items-start gap-2.5">
+            <Info className="w-4 h-4 text-cobalt-700 shrink-0 mt-0.5" />
+            <div>
+              <strong className="text-ink">Explainable Ranking Formula:</strong> Revision priority is computed as{' '}
+              <span className="font-mono">0.5·(1 − Mastery) + 0.3·WeaknessProb + 0.2·RecencyFactor</span>,
+              where <span className="font-mono">RecencyFactor = min(1.0, hours_since_practice / 72)</span>.
+              Prior to quiz attempts, topics start in transparent cold-start order.
+            </div>
           </div>
         </>
       )}
