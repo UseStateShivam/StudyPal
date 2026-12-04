@@ -9,10 +9,10 @@ from typing import List, Optional
 from pathlib import Path
 from fastapi import APIRouter, Depends, UploadFile, File, BackgroundTasks, Query, status
 from fastapi.concurrency import run_in_threadpool
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, Response
 from sqlalchemy.orm import Session
 from app.db.session import get_db, SessionLocal
-from app.db.models import Document, DocumentChunk, Course
+from app.db.models import Document, DocumentBlob, DocumentChunk, Course
 from app.schemas import (
     DocumentOut,
     DocumentStatusOut,
@@ -113,11 +113,16 @@ def process_document_pipeline(document_id: str):
 
             storage_path = Path(doc.storage_identifier)
             if not storage_path.exists():
-                doc.processing_status = "failed"
-                doc.processing_stage = "Failed"
-                doc.error_message = "Uploaded file was missing from local storage."
-                db.commit()
-                return
+                blob = db.query(DocumentBlob).filter(DocumentBlob.document_id == doc.id).first()
+                if blob and blob.content_bytes:
+                    storage_path.parent.mkdir(parents=True, exist_ok=True)
+                    storage_path.write_bytes(blob.content_bytes)
+                else:
+                    doc.processing_status = "failed"
+                    doc.processing_stage = "Failed"
+                    doc.error_message = "Uploaded file was missing from local storage."
+                    db.commit()
+                    return
 
             # 1. Extraction (with page-level progress updates for large books)
             def on_extract_progress(done_pages: int, total_pages: int):
@@ -228,7 +233,7 @@ async def upload_document(
     db: Session = Depends(get_db),
 ):
     """Stream and validate a PDF or TXT study document (including full books up to 150 MB) for indexing."""
-    filename = file.filename or "uploaded_document"
+    filename = (file.filename or "uploaded_document")[:250]
     ext = filename.split(".")[-1].lower() if "." in filename else ""
 
     if ext not in settings.ALLOWED_EXTENSIONS:
@@ -316,6 +321,15 @@ async def upload_document(
         progress_pct=0,
     )
     db.add(document)
+    db.flush()
+
+    # Persist file bytes in DB when using serverless or external DB so files survive across ephemeral containers
+    if total_bytes <= 25 * 1024 * 1024 and (
+        settings._use_tmp_storage() or not settings.get_database_url().startswith("sqlite")
+    ):
+        with open(safe_storage_id, "rb") as f:
+            db.add(DocumentBlob(document_id=document.id, content_bytes=f.read()))
+
     db.commit()
     db.refresh(document)
 
@@ -412,18 +426,28 @@ def download_document_file(
     document_id: str,
     db: Session = Depends(get_db),
 ):
-    """Serve the original uploaded PDF or TXT file inline."""
+    """Serve the original uploaded PDF or TXT file inline from local storage or database blob."""
     doc = _get_document_or_404(document_id, db)
-    storage_path = Path(doc.storage_identifier)
-    if not storage_path.exists():
-        raise EntityNotFoundException("DocumentFile", document_id)
     media_type = "application/pdf" if doc.file_type == "pdf" else "text/plain"
-    return FileResponse(
-        path=str(storage_path),
-        media_type=media_type,
-        filename=doc.original_filename,
-        content_disposition_type="inline",
-    )
+    storage_path = Path(doc.storage_identifier)
+    if storage_path.exists():
+        return FileResponse(
+            path=str(storage_path),
+            media_type=media_type,
+            filename=doc.original_filename,
+            content_disposition_type="inline",
+        )
+
+    blob = db.query(DocumentBlob).filter(DocumentBlob.document_id == doc.id).first()
+    if blob and blob.content_bytes:
+        safe_name = doc.original_filename.replace('"', "")
+        return Response(
+            content=blob.content_bytes,
+            media_type=media_type,
+            headers={"Content-Disposition": f'inline; filename="{safe_name}"'},
+        )
+
+    raise EntityNotFoundException("DocumentFile", document_id)
 
 
 @router.delete("/documents/{document_id}", status_code=status.HTTP_204_NO_CONTENT)

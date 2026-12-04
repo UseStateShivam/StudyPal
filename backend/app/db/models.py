@@ -24,6 +24,7 @@ from sqlalchemy import (
     Float,
     Boolean,
     DateTime,
+    LargeBinary,
     ForeignKey,
     Index,
     UniqueConstraint,
@@ -103,10 +104,21 @@ class Document(Base):
     # Relationships
     course = relationship("Course", back_populates="documents")
     chunks = relationship("DocumentChunk", back_populates="document", cascade="all, delete-orphan")
+    blob = relationship("DocumentBlob", back_populates="document", uselist=False, cascade="all, delete-orphan")
 
     __table_args__ = (
         Index("ix_documents_course_checksum", "course_id", "content_checksum"),
     )
+
+
+class DocumentBlob(Base):
+    __tablename__ = "document_blobs"
+
+    document_id = Column(String(36), ForeignKey("documents.id", ondelete="CASCADE"), primary_key=True)
+    content_bytes = Column(LargeBinary, nullable=False)
+    created_at = Column(DateTime(timezone=True), default=utc_now, nullable=False)
+
+    document = relationship("Document", back_populates="blob")
 
 
 class Topic(Base):

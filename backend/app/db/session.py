@@ -10,16 +10,18 @@ from app.config import settings
 
 db_url = settings.get_database_url()
 
-# SQLite specific connect args and concurrency hardening
+# SQLite specific connect args and serverless Postgres connection pooling resilience
 connect_args = {}
+engine_kwargs = {"echo": False, "future": True, "pool_pre_ping": True}
 if db_url.startswith("sqlite"):
     connect_args = {"check_same_thread": False, "timeout": 30}
+else:
+    engine_kwargs["pool_recycle"] = 300
 
 engine = create_engine(
     db_url,
     connect_args=connect_args,
-    echo=False,
-    future=True,
+    **engine_kwargs,
 )
 
 

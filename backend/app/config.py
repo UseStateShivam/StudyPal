@@ -5,6 +5,7 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 from pydantic import Field
 import os
 from pathlib import Path
+from urllib.parse import urlparse, parse_qsl, urlencode, urlunparse
 
 
 _BASE_DIR = Path(__file__).resolve().parent.parent.parent
@@ -84,9 +85,33 @@ class Settings(BaseSettings):
         except Exception:
             return True
 
+    def is_ephemeral_serverless_sqlite(self) -> bool:
+        """True when running in a serverless runtime backed only by ephemeral /tmp SQLite."""
+        return self._use_tmp_storage() and self.get_database_url().startswith("sqlite")
+
     def get_database_url(self) -> str:
-        """Resolve relative sqlite:///./ paths against BASE_DIR (or /tmp on read-only/Vercel serverless)."""
-        url = self.DATABASE_URL
+        """Resolve Postgres env vars (Vercel/Neon/Supabase) or sqlite:///./ paths."""
+        raw_env_db = (
+            os.getenv("DATABASE_URL")
+            or os.getenv("POSTGRES_URL")
+            or os.getenv("NEON_DATABASE_URL")
+            or os.getenv("POSTGRES_URL_NON_POOLING")
+        )
+        url = (raw_env_db or self.DATABASE_URL).strip()
+
+        if url.startswith("postgres://"):
+            url = "postgresql+psycopg2://" + url[len("postgres://"):]
+        elif url.startswith("postgresql://") and "+psycopg2" not in url and "+asyncpg" not in url:
+            url = "postgresql+psycopg2://" + url[len("postgresql://"):]
+
+        if url.startswith("postgresql+psycopg2://"):
+            parsed = urlparse(url)
+            if parsed.query:
+                bad_keys = {"pgbouncer", "supa", "connection_limit", "pool_timeout"}
+                kept = [(k, v) for k, v in parse_qsl(parsed.query) if k.lower() not in bad_keys]
+                url = urlunparse(parsed._replace(query=urlencode(kept)))
+            return url
+
         if url.startswith("sqlite:///./"):
             rel_name = url[len("sqlite:///./"):]
             if self._use_tmp_storage():

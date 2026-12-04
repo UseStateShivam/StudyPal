@@ -155,3 +155,52 @@ def test_no_login_multi_pdf_topics_and_quiz_flow():
     assert done.status_code == 200
     assert client.get(f"/api/v1/courses/{course_id}/progress").status_code == 200
     assert client.get(f"/api/v1/courses/{course_id}/recommendations").status_code == 200
+
+    # 6. Verify /health/ready exposes storage_mode and is_ephemeral
+    health = client.get("/api/v1/health/ready")
+    assert health.status_code == 200
+    assert "is_ephemeral" in health.json()
+    assert "storage_mode" in health.json()
+
+
+def test_postgres_url_normalization_and_blob_fallback(monkeypatch, tmp_path):
+    from app.config import Settings
+    from app.db.models import Document, DocumentBlob
+
+    monkeypatch.setenv("POSTGRES_URL", "postgres://user:pass@ep-cool-db.us-east-2.aws.neon.tech/neondb?sslmode=require&pgbouncer=true")
+    monkeypatch.delenv("DATABASE_URL", raising=False)
+    s = Settings()
+    normalized = s.get_database_url()
+    assert normalized.startswith("postgresql+psycopg2://user:pass@")
+    assert "sslmode=require" in normalized
+    assert "pgbouncer" not in normalized
+
+    # Simulate container B where local /tmp file is absent but DocumentBlob exists in DB
+    client = TestClient(app)
+    c_res = client.post("/api/v1/courses", json={"name": "Serverless Blob Test"})
+    course_id = c_res.json()["id"]
+    pdf_bytes = _make_pdf_bytes("BlobDoc", [["Memory virtualization allows containers to share physical RAM safely across workloads."]])
+
+    monkeypatch.setenv("VERCEL", "1")
+    up_res = client.post(
+        f"/api/v1/courses/{course_id}/documents",
+        files={"file": ("blob_doc.pdf", io.BytesIO(pdf_bytes), "application/pdf")},
+    )
+    assert up_res.status_code == 202
+    doc_id = up_res.json()["id"]
+
+    db = TestingSessionLocal()
+    try:
+        doc = db.query(Document).filter(Document.id == doc_id).first()
+        blob = db.query(DocumentBlob).filter(DocumentBlob.document_id == doc_id).first()
+        assert blob is not None
+        assert len(blob.content_bytes) == len(pdf_bytes)
+        if os.path.exists(doc.storage_identifier):
+            os.remove(doc.storage_identifier)
+    finally:
+        db.close()
+
+    # File download must still succeed from DocumentBlob even when local file is gone
+    dl = client.get(f"/api/v1/documents/{doc_id}/file")
+    assert dl.status_code == 200
+    assert dl.content == pdf_bytes

@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useState, useEffect } from 'react';
 import { NavLink, Link } from 'react-router-dom';
 import {
   BookOpen,
@@ -13,8 +13,10 @@ import {
   X,
   Upload,
   Plus,
+  AlertTriangle,
 } from 'lucide-react';
 import { useCourses } from '../context/CourseContext';
+import { api } from '../lib/api';
 
 interface LayoutProps {
   children: React.ReactNode;
@@ -23,6 +25,18 @@ interface LayoutProps {
 export const Layout: React.FC<LayoutProps> = ({ children }) => {
   const { courses, activeCourse, setActiveCourseId } = useCourses();
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
+  const [isEphemeralDb, setIsEphemeralDb] = useState(false);
+
+  useEffect(() => {
+    api
+      .get<{ is_ephemeral?: boolean }>('/health/ready')
+      .then((res) => {
+        if (res.data?.is_ephemeral) {
+          setIsEphemeralDb(true);
+        }
+      })
+      .catch(() => {});
+  }, []);
 
   const navItems = [
     { label: 'Overview', path: '/dashboard', icon: Home },
@@ -189,6 +203,22 @@ export const Layout: React.FC<LayoutProps> = ({ children }) => {
 
         {/* Page Container */}
         <main className="flex-1 p-5 md:p-8">
+          {isEphemeralDb && (
+            <div className="max-w-6xl mx-auto mb-5 p-3.5 rounded-lg bg-amber-50 border border-amber-300 text-amber-950 text-xs flex items-start gap-2.5">
+              <AlertTriangle className="w-4 h-4 text-amber-700 shrink-0 mt-0.5" />
+              <div>
+                <p className="font-semibold">
+                  Serverless Ephemeral Mode Detected (No Persistent Database Configured)
+                </p>
+                <p className="text-amber-900 mt-0.5 leading-relaxed">
+                  This deployment is currently using container-local <code>/tmp</code> SQLite, so courses and PDFs
+                  will vanish when requests hit different Vercel containers. Connect a free PostgreSQL database
+                  (<code>DATABASE_URL</code> or <code>POSTGRES_URL</code> in Vercel Environment Variables) so
+                  courses, PDFs, topics, and quizzes persist permanently across requests.
+                </p>
+              </div>
+            </div>
+          )}
           <div className="max-w-6xl mx-auto">{children}</div>
         </main>
       </div>

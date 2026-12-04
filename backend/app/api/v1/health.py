@@ -26,9 +26,12 @@ def readiness(db: Session = Depends(get_db)):
     except Exception:
         db_ok = False
 
+    is_ephemeral = settings.is_ephemeral_serverless_sqlite()
     return {
         "status": "ready" if db_ok else "unhealthy",
         "database_connected": db_ok,
         "embedding_model": settings.EMBEDDING_MODEL_NAME,
         "retrieval_method": settings.RETRIEVAL_METHOD,
+        "is_ephemeral": is_ephemeral,
+        "storage_mode": "ephemeral_serverless_sqlite" if is_ephemeral else "persistent_database",
     }
