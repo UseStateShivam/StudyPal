@@ -74,14 +74,15 @@ def init_db_once() -> None:
         Base.metadata.create_all(bind=engine)
         ensure_schema_columns(engine)
 
-        # In Vercel serverless deployments with an empty database, provision a deterministic demo student account
-        if os.getenv("VERCEL") or os.getenv("VERCEL_ENV"):
-            from app.db.models import User
-            from app.core.security import get_password_hash
-            db = SessionLocal()
-            try:
-                existing_demo = db.query(User).filter(User.email == "demo@studypal.edu").first()
-                if existing_demo is None:
+        # Provision a deterministic default workspace student account when none exists
+        from app.db.models import User
+        from app.core.security import get_password_hash
+        db = SessionLocal()
+        try:
+            existing_demo = db.query(User).filter(User.email == "demo@studypal.edu").first()
+            if existing_demo is None:
+                any_user = db.query(User).filter(User.is_active == True).first()
+                if any_user is None:
                     db.add(User(
                         id="00000000-0000-4000-8000-000000000001",
                         email="demo@studypal.edu",
@@ -90,10 +91,10 @@ def init_db_once() -> None:
                         is_active=True,
                     ))
                     db.commit()
-            except Exception:
-                db.rollback()
-            finally:
-                db.close()
+        except Exception:
+            db.rollback()
+        finally:
+            db.close()
 
         _db_initialized = True
 

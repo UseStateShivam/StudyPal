@@ -1,5 +1,5 @@
-import React, { useEffect, useState, useCallback } from 'react';
-import { Link } from 'react-router-dom';
+import React, { useEffect, useState, useCallback, useRef } from 'react';
+import { Link, useSearchParams } from 'react-router-dom';
 import { api, getApiErrorMessage } from '../../lib/api';
 import { useCourses } from '../../context/CourseContext';
 import { Course, DocumentItem } from '../../types';
@@ -18,10 +18,13 @@ import {
   X,
   BookOpen,
   ArrowRight,
+  Layers,
 } from 'lucide-react';
 
 export const CoursesPage: React.FC = () => {
   const { courses, activeCourse, setActiveCourseId, refreshCourses } = useCourses();
+  const [searchParams, setSearchParams] = useSearchParams();
+  const newCourseInputRef = useRef<HTMLInputElement>(null);
 
   const [documents, setDocuments] = useState<DocumentItem[]>([]);
   const [newCourseName, setNewCourseName] = useState('');
@@ -33,16 +36,24 @@ export const CoursesPage: React.FC = () => {
   const [editCourseName, setEditCourseName] = useState('');
   const [confirmDeleteCourseId, setConfirmDeleteCourseId] = useState<string | null>(null);
 
-  // Upload & polling state
+  // Multi-file upload & polling state
   const [isUploading, setIsUploading] = useState(false);
   const [uploadPct, setUploadPct] = useState(0);
   const [uploadFilename, setUploadFilename] = useState<string | null>(null);
+  const [uploadQueuePos, setUploadQueuePos] = useState<{ current: number; total: number } | null>(null);
   const [uploadError, setUploadError] = useState<string | null>(null);
   const [isDragging, setIsDragging] = useState(false);
   const [confirmDeleteDocId, setConfirmDeleteDocId] = useState<string | null>(null);
 
   // Book reader drawer
   const [readerDocId, setReaderDocId] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (searchParams.get('new') === '1') {
+      newCourseInputRef.current?.focus();
+      setSearchParams({}, { replace: true });
+    }
+  }, [searchParams, setSearchParams]);
 
   const loadDocuments = useCallback(async (courseId: string) => {
     try {
@@ -61,13 +72,13 @@ export const CoursesPage: React.FC = () => {
     }
   }, [activeCourse?.id, loadDocuments]);
 
+  const hasBusyDocs = documents.some(
+    (d) => d.processing_status === 'pending' || d.processing_status === 'processing'
+  );
+
   // Auto-poll while any document is pending or processing
   useEffect(() => {
-    if (!activeCourse?.id) return;
-    const busy = documents.some(
-      (d) => d.processing_status === 'pending' || d.processing_status === 'processing'
-    );
-    if (!busy) return;
+    if (!activeCourse?.id || !hasBusyDocs) return;
 
     const timer = setInterval(async () => {
       try {
@@ -85,7 +96,7 @@ export const CoursesPage: React.FC = () => {
     }, 1500);
 
     return () => clearInterval(timer);
-  }, [activeCourse?.id, documents, refreshCourses]);
+  }, [activeCourse?.id, hasBusyDocs, refreshCourses]);
 
   const handleCreateCourse = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -126,49 +137,62 @@ export const CoursesPage: React.FC = () => {
     }
   };
 
-  const uploadFile = async (file: File) => {
-    if (!activeCourse) return;
+  const uploadFiles = async (files: File[]) => {
+    if (!activeCourse || files.length === 0) return;
     setUploadError(null);
     setIsUploading(true);
-    setUploadPct(0);
-    setUploadFilename(file.name);
-
-    const formData = new FormData();
-    formData.append('file', file);
+    const errors: string[] = [];
 
     try {
-      await api.post(`/courses/${activeCourse.id}/documents`, formData, {
-        headers: { 'Content-Type': 'multipart/form-data' },
-        onUploadProgress: (evt) => {
-          if (evt.total) {
-            setUploadPct(Math.round((evt.loaded / evt.total) * 100));
-          }
-        },
-      });
+      for (let i = 0; i < files.length; i++) {
+        const file = files[i];
+        setUploadPct(0);
+        setUploadFilename(file.name);
+        setUploadQueuePos(files.length > 1 ? { current: i + 1, total: files.length } : null);
+
+        const formData = new FormData();
+        formData.append('file', file);
+
+        try {
+          await api.post(`/courses/${activeCourse.id}/documents`, formData, {
+            headers: { 'Content-Type': 'multipart/form-data' },
+            onUploadProgress: (evt) => {
+              if (evt.total) {
+                setUploadPct(Math.round((evt.loaded / evt.total) * 100));
+              }
+            },
+          });
+        } catch (err) {
+          errors.push(`${file.name}: ${getApiErrorMessage(err, 'Upload failed')}`);
+        }
+      }
+
+      if (errors.length > 0) {
+        setUploadError(errors.join(' | '));
+      }
       await loadDocuments(activeCourse.id);
       await refreshCourses(activeCourse.id);
-    } catch (err) {
-      setUploadError(getApiErrorMessage(err, 'File upload failed'));
     } finally {
       setIsUploading(false);
       setUploadPct(0);
       setUploadFilename(null);
+      setUploadQueuePos(null);
     }
   };
 
   const handleFileInput = async (e: React.ChangeEvent<HTMLInputElement>) => {
     if (!e.target.files || e.target.files.length === 0) return;
-    const file = e.target.files[0];
+    const files = Array.from(e.target.files);
     e.target.value = '';
-    await uploadFile(file);
+    await uploadFiles(files);
   };
 
   const handleDrop = async (e: React.DragEvent<HTMLLabelElement>) => {
     e.preventDefault();
     setIsDragging(false);
-    const file = e.dataTransfer.files?.[0];
-    if (file) {
-      await uploadFile(file);
+    const files = Array.from(e.dataTransfer.files || []);
+    if (files.length > 0) {
+      await uploadFiles(files);
     }
   };
 
@@ -205,13 +229,13 @@ export const CoursesPage: React.FC = () => {
   return (
     <div className="space-y-6">
       <div className="pb-5 border-b border-hairline">
-        <p className="text-xs font-mono uppercase tracking-wider text-ink-subtle">Course Library</p>
+        <p className="text-xs font-mono uppercase tracking-wider text-ink-subtle">Courses &amp; Uploads</p>
         <h1 className="font-serif text-3xl font-medium text-ink tracking-tight mt-1">
-          Books, Notes &amp; Document Indexing
+          Select or Create a Course &amp; Upload PDFs
         </h1>
         <p className="text-sm text-ink-muted mt-1">
-          Create courses and upload full PDF books or plain-text notes (up to 150 MB). Uploaded files are
-          extracted page-by-page, clustered into topics, and turned into practice quizzes automatically.
+          Create or select a course on the left, then upload one or multiple PDF / TXT study files.
+          StudyPal extracts topics, organizes content under each topic, and generates practice quizzes automatically.
         </p>
       </div>
 
@@ -221,7 +245,7 @@ export const CoursesPage: React.FC = () => {
           <div className="bg-surface border border-hairline rounded-lg p-5">
             <h2 className="text-xs font-semibold uppercase tracking-wider text-ink-subtle mb-3 flex items-center gap-1.5">
               <FolderPlus className="w-3.5 h-3.5 text-cobalt-700" />
-              New Course
+              Create New Course
             </h2>
             {courseActionError && (
               <div className="mb-3 p-2.5 bg-red-50 border border-red-200 rounded text-xs text-red-800">
@@ -230,9 +254,10 @@ export const CoursesPage: React.FC = () => {
             )}
             <form onSubmit={handleCreateCourse} className="space-y-2.5">
               <input
+                ref={newCourseInputRef}
                 type="text"
                 required
-                placeholder="Course name (e.g. Database Systems)"
+                placeholder="Course name (e.g. Operating Systems)"
                 value={newCourseName}
                 onChange={(e) => setNewCourseName(e.target.value)}
                 className="w-full px-3 py-2 bg-paper border border-hairline rounded-md text-ink placeholder-ink-subtle text-sm focus:border-cobalt-600 focus:bg-surface focus:outline-none"
@@ -368,7 +393,7 @@ export const CoursesPage: React.FC = () => {
         <div className="lg:col-span-8">
           {!activeCourse ? (
             <div className="bg-surface border border-hairline rounded-lg p-12 text-center text-sm text-ink-subtle">
-              Select or create a course on the left to upload books and lecture materials.
+              Select or create a course on the left to upload PDFs and extract topics.
             </div>
           ) : (
             <div className="bg-surface border border-hairline rounded-lg p-6 space-y-6">
@@ -376,7 +401,7 @@ export const CoursesPage: React.FC = () => {
                 <div>
                   <h2 className="font-serif text-xl font-medium text-ink">{activeCourse.name}</h2>
                   <p className="text-xs text-ink-subtle mt-0.5">
-                    {activeCourse.description || 'Upload PDF textbooks or plain-text notes below.'}
+                    {activeCourse.description || 'Upload one or multiple PDF / TXT files below.'}
                   </p>
                 </div>
 
@@ -384,13 +409,14 @@ export const CoursesPage: React.FC = () => {
                   <div className="flex items-center gap-2 shrink-0">
                     <Link
                       to="/topics"
-                      className="px-3 py-1.5 text-xs font-medium border border-hairline rounded-md hover:bg-paper text-ink"
+                      className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold border border-hairline rounded-md bg-paper hover:bg-rail text-ink transition"
                     >
-                      Explore Topics
+                      <Layers className="w-3.5 h-3.5 text-cobalt-700" />
+                      View Extracted Topics
                     </Link>
                     <Link
                       to="/quiz"
-                      className="inline-flex items-center gap-1 px-3 py-1.5 text-xs font-semibold bg-cobalt-700 hover:bg-cobalt-800 text-white rounded-md"
+                      className="inline-flex items-center gap-1 px-3 py-1.5 text-xs font-semibold bg-cobalt-700 hover:bg-cobalt-800 text-white rounded-md transition"
                     >
                       Take Quiz <ArrowRight className="w-3.5 h-3.5" />
                     </Link>
@@ -416,7 +442,10 @@ export const CoursesPage: React.FC = () => {
                 {isUploading ? (
                   <div className="max-w-sm mx-auto space-y-2">
                     <p className="text-sm font-medium text-ink">
-                      Uploading {uploadFilename} ({uploadPct}%)
+                      {uploadQueuePos
+                        ? `Uploading (${uploadQueuePos.current} of ${uploadQueuePos.total}): ${uploadFilename}`
+                        : `Uploading ${uploadFilename}`}{' '}
+                      ({uploadPct}%)
                     </p>
                     <div className="w-full h-2 bg-rail rounded-full overflow-hidden">
                       <div
@@ -428,17 +457,18 @@ export const CoursesPage: React.FC = () => {
                 ) : (
                   <>
                     <p className="text-sm font-medium text-ink">
-                      Drop a full PDF book or study notes here, or click to browse
+                      Drop one or multiple PDF books / notes here, or click to browse
                     </p>
                     <p className="text-xs text-ink-subtle mt-1">
-                      Supports selectable-text <span className="font-mono">.pdf</span> and{' '}
-                      <span className="font-mono">.txt</span> files up to 150 MB
+                      Select multiple <span className="font-mono">.pdf</span> or{' '}
+                      <span className="font-mono">.txt</span> files at once (up to 150 MB each)
                     </p>
                   </>
                 )}
                 <input
                   type="file"
                   accept=".pdf,.txt"
+                  multiple
                   onChange={handleFileInput}
                   disabled={isUploading}
                   className="hidden"
@@ -449,6 +479,38 @@ export const CoursesPage: React.FC = () => {
                 <div className="p-3 bg-red-50 border border-red-200 rounded-md text-red-800 text-xs flex items-start gap-2">
                   <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
                   <span>{uploadError}</span>
+                </div>
+              )}
+
+              {/* Ready CTA Strip */}
+              {hasReadyDocs && !hasBusyDocs && (activeCourse.topic_count || 0) > 0 && (
+                <div className="p-4 rounded-lg bg-emerald-50/70 border border-emerald-200 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                  <div className="flex items-start gap-2.5">
+                    <CheckCircle2 className="w-4 h-4 text-emerald-700 shrink-0 mt-0.5" />
+                    <div className="text-xs text-emerald-950">
+                      <p className="font-semibold">
+                        Extraction complete: {activeCourse.topic_count} topics &amp;{' '}
+                        {activeCourse.question_count ?? 0} quiz questions ready
+                      </p>
+                      <p className="text-emerald-800 mt-0.5">
+                        Inspect each extracted topic and its source content, or jump straight into your quiz.
+                      </p>
+                    </div>
+                  </div>
+                  <div className="flex items-center gap-2 shrink-0">
+                    <Link
+                      to="/topics"
+                      className="px-3 py-1.5 rounded-md bg-surface border border-emerald-300 text-emerald-900 text-xs font-semibold hover:bg-emerald-100/60 transition"
+                    >
+                      Explore Topics
+                    </Link>
+                    <Link
+                      to="/quiz"
+                      className="inline-flex items-center gap-1 px-3 py-1.5 rounded-md bg-emerald-700 hover:bg-emerald-800 text-white text-xs font-semibold transition"
+                    >
+                      Start Quiz <ArrowRight className="w-3.5 h-3.5" />
+                    </Link>
+                  </div>
                 </div>
               )}
 

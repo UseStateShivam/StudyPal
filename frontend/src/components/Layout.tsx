@@ -1,5 +1,5 @@
 import React, { useState } from 'react';
-import { NavLink, useNavigate, Link } from 'react-router-dom';
+import { NavLink, Link } from 'react-router-dom';
 import {
   BookOpen,
   Home,
@@ -9,10 +9,10 @@ import {
   CheckSquare,
   BarChart3,
   Compass,
-  LogOut,
   Menu,
   X,
   Upload,
+  Plus,
 } from 'lucide-react';
 import { useCourses } from '../context/CourseContext';
 
@@ -21,31 +21,15 @@ interface LayoutProps {
 }
 
 export const Layout: React.FC<LayoutProps> = ({ children }) => {
-  const navigate = useNavigate();
   const { courses, activeCourse, setActiveCourseId } = useCourses();
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
 
-  const userStr = localStorage.getItem('studypal_user');
-  const user = userStr ? JSON.parse(userStr) : null;
-  const initials = (user?.display_name || user?.email || 'S')
-    .split(/\s+/)
-    .slice(0, 2)
-    .map((s: string) => s[0]?.toUpperCase() || '')
-    .join('');
-
-  const handleLogout = () => {
-    localStorage.removeItem('studypal_token');
-    localStorage.removeItem('studypal_user');
-    localStorage.removeItem('studypal_active_course_id');
-    navigate('/login');
-  };
-
   const navItems = [
     { label: 'Overview', path: '/dashboard', icon: Home },
-    { label: 'Library & Books', path: '/courses', icon: Library },
-    { label: 'Topic Map', path: '/topics', icon: Layers },
-    { label: 'Search Book', path: '/search', icon: Search },
-    { label: 'Practice Quiz', path: '/quiz', icon: CheckSquare },
+    { label: 'Courses & PDFs', path: '/courses', icon: Library },
+    { label: 'Extracted Topics', path: '/topics', icon: Layers },
+    { label: 'Take Quiz', path: '/quiz', icon: CheckSquare },
+    { label: 'Search Content', path: '/search', icon: Search },
     { label: 'Mastery Progress', path: '/progress', icon: BarChart3 },
     { label: 'Revision Plan', path: '/recommendations', icon: Compass },
   ];
@@ -99,30 +83,16 @@ export const Layout: React.FC<LayoutProps> = ({ children }) => {
         </nav>
       </div>
 
-      {/* User Footer */}
+      {/* Workspace Status Footer */}
       <div className="p-3.5 border-t border-hairline bg-rail">
-        <div className="flex items-center justify-between gap-2">
-          <div className="flex items-center gap-2.5 min-w-0">
-            <span className="w-8 h-8 rounded-full bg-surface border border-hairline text-xs font-semibold text-ink flex items-center justify-center shrink-0">
-              {initials}
-            </span>
-            <div className="min-w-0">
-              <p className="text-xs font-semibold text-ink truncate">
-                {user?.display_name || 'Student'}
-              </p>
-              <p className="text-[11px] text-ink-subtle truncate">
-                {user?.email || 'demo@studypal.edu'}
-              </p>
-            </div>
+        <div className="flex items-center gap-2.5 min-w-0">
+          <span className="w-8 h-8 rounded-full bg-cobalt-700 text-white text-xs font-semibold flex items-center justify-center shrink-0">
+            SP
+          </span>
+          <div className="min-w-0">
+            <p className="text-xs font-semibold text-ink truncate">StudyPal Engine</p>
+            <p className="text-[11px] text-ink-subtle truncate">Open Workspace · Ready</p>
           </div>
-          <button
-            type="button"
-            onClick={handleLogout}
-            title="Sign out"
-            className="p-1.5 text-ink-subtle hover:text-red-700 hover:bg-surface rounded-md transition"
-          >
-            <LogOut className="w-4 h-4" />
-          </button>
         </div>
       </div>
     </div>
@@ -188,6 +158,8 @@ export const Layout: React.FC<LayoutProps> = ({ children }) => {
                     <span>{activeCourse.chunk_count || 0} passages</span>
                     <span>·</span>
                     <span>{activeCourse.topic_count || 0} topics</span>
+                    <span>·</span>
+                    <span>{activeCourse.question_count || 0} quiz Qs</span>
                   </span>
                 )}
               </div>
@@ -196,19 +168,28 @@ export const Layout: React.FC<LayoutProps> = ({ children }) => {
             )}
           </div>
 
-          <Link
-            to="/courses"
-            className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-md bg-cobalt-700 hover:bg-cobalt-800 text-white transition shrink-0"
-          >
-            <Upload className="w-3.5 h-3.5" />
-            <span className="hidden sm:inline">Upload Book / Notes</span>
-            <span className="sm:hidden">Upload</span>
-          </Link>
+          <div className="flex items-center gap-2 shrink-0">
+            <Link
+              to="/courses?new=1"
+              className="hidden sm:inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium rounded-md border border-hairline bg-paper hover:bg-rail text-ink transition"
+            >
+              <Plus className="w-3.5 h-3.5 text-cobalt-700" />
+              New Course
+            </Link>
+            <Link
+              to="/courses"
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-md bg-cobalt-700 hover:bg-cobalt-800 text-white transition"
+            >
+              <Upload className="w-3.5 h-3.5" />
+              <span className="hidden sm:inline">Upload PDFs</span>
+              <span className="sm:hidden">Upload</span>
+            </Link>
+          </div>
         </header>
 
         {/* Page Container */}
         <main className="flex-1 p-5 md:p-8">
-          <div className="max-w-5xl mx-auto">{children}</div>
+          <div className="max-w-6xl mx-auto">{children}</div>
         </main>
       </div>
     </div>

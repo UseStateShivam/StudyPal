@@ -1,17 +1,17 @@
 """Unsupervised concept discovery using K-Means clustering with K-Means++ initialization.
 
 Features:
-- Document chunk clustering on dense embeddings (adaptive K for full-book scale).
+- Document chunk clustering on dense embeddings (adaptive K from single notes to full books).
 - Silhouette score evaluation for cluster cohesion.
-- Corpus-contrastive TF-IDF topic labeling filtering textbook boilerplate.
-- Centroid-nearest extractive summary generation per topic.
+- Keyphrase-prioritized contrastive TF-IDF and TOC-aware topic labeling.
+- Clean, complete-sentence topic definitions and extracted key takeaways per topic.
 - Graceful fallback for small corpora (< 4 chunks).
 """
 
 import json
 import math
 import re
-from typing import List, Dict, Any, Tuple, Optional
+from typing import List, Dict, Any, Tuple, Optional, Set
 import numpy as np
 from sklearn.cluster import KMeans, MiniBatchKMeans
 from sklearn.metrics import silhouette_score
@@ -33,46 +33,400 @@ BOOK_BOILERPLATE_STOPWORDS = set(ENGLISH_STOP_WORDS) | {
     "may", "can", "could", "would", "should", "must", "need", "like", "way",
     "different", "similar", "important", "large", "small", "number", "value", "values",
     "case", "cases", "type", "types", "set", "form", "result", "results", "make",
-    "based", "called", "include", "includes", "including", "provide", "provides",
+    "based", "include", "includes", "including", "provide", "provides",
+    "identify", "identified", "identifies", "identifying", "reviewed", "reviews",
+    "integrate", "integrated", "integrating", "possible", "possibly",
+    "proposed", "propose", "proposes", "expected", "expect", "deliverable", "deliverables",
+    "week", "weeks", "timeline", "conclusion", "abstract", "statement",
+    "objective", "objectives", "outcome", "outcomes", "extension", "extensions",
+    "additional", "area", "areas", "interest", "relevant", "certain", "normal",
+    "brief", "simple", "various", "multiple", "several", "significant", "major",
+    "main", "key", "core", "basic", "general", "specific", "overall", "current",
+    "existing", "high", "low", "good", "better", "best", "helps", "help",
+    "support", "supports", "present", "presents", "describe", "describes", "described",
+    "explain", "explains", "explained", "discuss", "discusses", "discussed",
+    "reduce", "reduces", "increase", "increases", "improve", "improves", "improved",
+    "perform", "performs", "performed", "apply", "applies", "applied",
+    "obtain", "obtained", "select", "selected", "setup", "access",
+    "signs", "sign", "condition", "conditions", "level", "levels", "step", "steps",
+    "http", "https", "www", "com", "org", "edu", "available", "page", "url",
+    "mitigate", "mitigates", "optimize", "optimizes", "optimized", "install", "configure",
+    "compute", "computes", "measure", "measures", "evaluate", "evaluates",
+    "predict", "predicts", "generate", "generates", "within-cluster", "sum",
+    "poor", "bad", "weak", "strong", "heavy", "heavily", "wide", "widely",
+    "total", "entire", "full", "common", "commonly", "frequently", "usually",
+}
+
+# Generic single nouns that read poorly alone as a topic title (still allowed inside multi-word phrases)
+_GENERIC_SINGLE_TERMS = {
+    "system", "systems", "model", "models", "data", "information", "feature", "features",
+    "method", "methods", "approach", "approaches", "project", "projects", "process",
+    "processes", "processing", "technique", "techniques", "application", "applications",
+    "student", "students", "driver", "drivers", "user", "users", "time", "work", "works",
+    "working", "detection", "analysis", "learning", "algorithm", "algorithms", "design",
+    "implementation", "testing", "evaluation", "monitoring", "alert", "alerts",
+}
+
+_KNOWN_ACRONYMS = {
+    "ai", "ml", "dl", "nlp", "cv", "bkt", "cpu", "gpu", "ram", "rom", "io",
+    "tcp", "udp", "ip", "dns", "http", "https", "tls", "ssl", "sql", "db",
+    "dbms", "os", "tlb", "mmu", "api", "rest", "ui", "ux", "id", "oop",
+    "svm", "knn", "cnn", "rnn", "lstm", "svd", "pca", "roc", "auc", "f1",
+}
+
+_GENERIC_TOC_TITLES = {
+    "abstract", "introduction", "preface", "foreword", "conclusion", "conclusions",
+    "references", "bibliography", "appendix", "index", "glossary", "acknowledgments",
+    "acknowledgements", "table of contents", "contents", "summary", "overview",
+    "expected outcomes", "implementation timeline", "problem statement", "objectives",
 }
 
 
 def _clean_label_term(term: str) -> str:
-    return re.sub(r"\s+", " ", term.strip()).title()
+    cleaned = re.sub(r"\s+", " ", term.strip())
+    if not cleaned:
+        return ""
+    words = cleaned.split()
+    out: List[str] = []
+    for w in words:
+        lw = w.lower()
+        if lw in _KNOWN_ACRONYMS:
+            out.append(lw.upper())
+        elif lw == "k-means":
+            out.append("K-Means")
+        elif lw == "tf-idf":
+            out.append("TF-IDF")
+        elif "-" in w:
+            parts = [p.upper() if p.lower() in _KNOWN_ACRONYMS else p.capitalize() for p in w.split("-")]
+            out.append("-".join(parts))
+        else:
+            out.append(w.capitalize())
+    return " ".join(out)
+
+
+def _terms_overlap(a: str, b: str) -> bool:
+    wa = [w for w in a.lower().split() if len(w) >= 3]
+    wb = [w for w in b.lower().split() if len(w) >= 3]
+    if not wa or not wb:
+        return a.lower() == b.lower()
+    for xa in wa:
+        for xb in wb:
+            if xa == xb or xa[:5] == xb[:5] or xa in xb or xb in xa:
+                return True
+    return False
+
+
+def _clean_sentence_prefix(text: str) -> str:
+    s = re.sub(r"\s+", " ", text).strip()
+    # Strip leading bullet characters
+    s = re.sub(r"^[•◦▪‣\-*]+\s*", "", s)
+    # Strip leading section numbers like "1 ", "1.2 ", "12. "
+    s = re.sub(r"^\d+(?:\.\d+)*[.)]?\s+(?=[A-Z])", "", s)
+    # Strip common heading words jammed before a real sentence (e.g. "Abstract Driver drowsiness...")
+    s = re.sub(
+        r"^(?:Abstract|Introduction|Conclusion|Overview|Summary|Problem Statement|Expected Outcomes|Proposed System)\s+(?=[A-Z][a-z])",
+        "",
+        s,
+    )
+    return s.strip()
+
+
+def _split_clean_sentences(text: str) -> List[str]:
+    if not text:
+        return []
+    candidates: List[str] = []
+    for block in text.splitlines():
+        block = block.strip()
+        if not block:
+            continue
+        for raw_sent in re.split(r"(?<=[.!?])\s+", block):
+            cleaned = _clean_sentence_prefix(raw_sent)
+            if cleaned:
+                candidates.append(cleaned)
+    return candidates
+
+
+def _score_explanatory_sentence(sent: str, keywords: List[str]) -> float:
+    if not sent or not sent.endswith("."):
+        return -1.0
+    if not sent[0].isupper():
+        return -1.0
+    words = sent.split()
+    if len(words) < 9 or len(words) > 38:
+        return -1.0
+    lower = sent.lower()
+    bad_starts = (
+        "and ", "or ", "but ", "however,", "therefore,", "furthermore,", "moreover,",
+        "for example,", "in addition,", "in contrast,", "meanwhile,", "this ", "these ",
+        "those ", "it ", "they ", "figure ", "table ", "see ", "page ",
+    )
+    if any(lower.startswith(b) for b in bad_starts):
+        return -1.0
+    if any(m in lower for m in ("http://", "https://", "www.", "isbn", "copyright", "submitted by")):
+        return -1.0
+    alpha_ratio = sum(1 for ch in sent if ch.isalpha() or ch == " ") / max(1, len(sent))
+    if alpha_ratio < 0.78:
+        return -1.0
+
+    score = 1.0
+    for kw in keywords[:8]:
+        k = kw.strip().lower()
+        if k and k in lower:
+            score += 2.0 if " " in k else 1.2
+    if re.search(r"\b(?:is|are|refers to|enables|allows|uses|monitors|measures|determines|provides|ensures|describes|defines|models|groups|maps)\b", lower):
+        score += 1.5
+    if 12 <= len(words) <= 28:
+        score += 0.8
+    return score
+
+
+def extract_topic_summary(
+    member_chunks: List[Dict[str, Any]],
+    keywords: Optional[List[str]] = None,
+    centroid: Optional[np.ndarray] = None,
+    vectors: Optional[np.ndarray] = None,
+    member_indices: Optional[List[int]] = None,
+) -> str:
+    """Build a clear, complete-sentence definition/overview for a topic cluster."""
+    kw_list = keywords or []
+    ordered_indices: List[int]
+    if member_indices is not None:
+        if centroid is not None and vectors is not None and vectors.shape[0] > max(member_indices):
+            member_vecs = vectors[member_indices]
+            dists = np.linalg.norm(member_vecs - centroid.reshape(1, -1), axis=1)
+            order = np.argsort(dists)
+            ordered_indices = [member_indices[int(i)] for i in order]
+        else:
+            ordered_indices = list(member_indices)
+    else:
+        ordered_indices = list(range(len(member_chunks)))
+
+    if not ordered_indices:
+        return ""
+
+    scored_sents: List[Tuple[float, str]] = []
+    seen_lower: Set[str] = set()
+    for rank, idx in enumerate(ordered_indices[:12]):
+        txt = member_chunks[idx].get("text_content", "")
+        centrality_bonus = max(0.0, 1.5 - 0.2 * rank)
+        for sent in _split_clean_sentences(txt):
+            key = sent.lower()
+            if key in seen_lower:
+                continue
+            seen_lower.add(key)
+            sc = _score_explanatory_sentence(sent, kw_list)
+            if sc > 0:
+                scored_sents.append((sc + centrality_bonus, sent))
+
+    if not scored_sents:
+        fallback_txt = _clean_sentence_prefix(member_chunks[ordered_indices[0]].get("text_content", ""))
+        sents = _split_clean_sentences(fallback_txt)
+        if sents:
+            return sents[0][:300]
+        return fallback_txt[:240] + ("..." if len(fallback_txt) > 240 else "")
+
+    scored_sents.sort(key=lambda x: x[0], reverse=True)
+    chosen: List[str] = [scored_sents[0][1]]
+    total_len = len(chosen[0])
+    for _, cand in scored_sents[1:]:
+        if len(chosen) >= 2:
+            break
+        # Skip near-duplicate sentences
+        w_first = set(chosen[0].lower().split())
+        w_cand = set(cand.lower().split())
+        if len(w_first & w_cand) / max(1, min(len(w_first), len(w_cand))) > 0.65:
+            continue
+        if total_len + len(cand) + 1 <= 340:
+            chosen.append(cand)
+            total_len += len(cand) + 1
+
+    summary = " ".join(chosen)
+    if len(summary) > 360:
+        summary = summary[:357].rsplit(" ", 1)[0] + "..."
+    return summary
+
+
+def extract_topic_key_points(
+    chunks: List[Dict[str, Any]],
+    keywords: Optional[List[str]] = None,
+    max_points: int = 5,
+    exclude_summary: Optional[str] = None,
+) -> List[Dict[str, Any]]:
+    """Extract 3-5 clean, source-attributed takeaway points from chunks under a topic."""
+    kw_list = keywords or []
+    excl_lower = (exclude_summary or "").lower()
+    scored: List[Tuple[float, Dict[str, Any]]] = []
+    seen_sents: Set[str] = set()
+
+    for c in chunks:
+        doc_id = c.get("document_id") or ""
+        doc_title = c.get("document_title") or "Course Document"
+        page_num = c.get("page_number")
+        for sent in _split_clean_sentences(c.get("text_content", "")):
+            sl = sent.lower()
+            if sl in seen_sents:
+                continue
+            sc = _score_explanatory_sentence(sent, kw_list)
+            if sc <= 0:
+                continue
+            # Strongly prefer distinct takeaways not already shown verbatim in the summary
+            if sl in excl_lower:
+                sc -= 10.0
+            seen_sents.add(sl)
+            scored.append((
+                sc,
+                {
+                    "text": sent,
+                    "document_id": doc_id,
+                    "document_title": doc_title,
+                    "page_number": page_num,
+                },
+            ))
+
+    scored.sort(key=lambda x: x[0], reverse=True)
+    picked: List[Dict[str, Any]] = []
+    for sc, item in scored:
+        if sc < -2.0 and picked:
+            continue
+        w_item = set(item["text"].lower().split())
+        if any(
+            len(w_item & set(p["text"].lower().split())) / max(1, min(len(w_item), len(p["text"].split()))) > 0.65
+            for p in picked
+        ):
+            continue
+        picked.append(item)
+        if len(picked) >= max_points:
+            break
+
+    # Fallback if chunk only contained one long sentence or cover-page prose
+    if not picked and chunks:
+        for c in chunks[:2]:
+            sents = _split_clean_sentences(c.get("text_content", ""))
+            for sent in sents:
+                if len(sent.split()) >= 6 and sent.lower() not in excl_lower:
+                    picked.append({
+                        "text": sent[:260] + ("..." if len(sent) > 260 else ""),
+                        "document_id": c.get("document_id") or "",
+                        "document_title": c.get("document_title") or "Course Document",
+                        "page_number": c.get("page_number"),
+                    })
+                    break
+            if picked:
+                break
+    return picked
+
+
+def _build_label_from_ranked_terms(ranked_terms: List[Tuple[str, float]], used_labels: Set[str]) -> Tuple[str, List[str]]:
+    """Choose a clean, non-redundant topic label prioritizing meaningful bigrams over generic unigrams."""
+    if not ranked_terms:
+        return "Course Concepts", []
+
+    # Re-rank for title selection: boost 2-word phrases, penalize generic single nouns
+    title_scored: List[Tuple[float, str]] = []
+    all_keywords: List[str] = []
+
+    for term, score in ranked_terms:
+        if len(all_keywords) < 6:
+            if not any(_terms_overlap(term, prev) and term != prev for prev in all_keywords if len(term.split()) == 1 and len(prev.split()) == 1):
+                if term not in all_keywords:
+                    all_keywords.append(term)
+
+        words = term.split()
+        adj = score
+        if len(words) >= 2:
+            adj *= 1.65
+        elif words[0].lower() in _GENERIC_SINGLE_TERMS:
+            adj *= 0.45
+        title_scored.append((adj, term))
+
+    title_scored.sort(key=lambda x: x[0], reverse=True)
+
+    title_parts: List[str] = []
+    for _, term in title_scored:
+        if any(_terms_overlap(term, existing) for existing in title_parts):
+            continue
+        title_parts.append(term)
+        if len(title_parts) == 2:
+            break
+        # If first term is already a descriptive 2-word phrase, still look for 1 distinct companion phrase
+        if len(title_parts) == 1 and len(title_parts[0].split()) >= 2:
+            continue
+
+    if not title_parts:
+        title_parts = [ranked_terms[0][0]]
+
+    candidate = " & ".join(_clean_label_term(p) for p in title_parts)[:95]
+    if candidate in used_labels:
+        for _, extra in title_scored:
+            if not any(_terms_overlap(extra, p) for p in title_parts[:1]):
+                alt = " & ".join([_clean_label_term(title_parts[0]), _clean_label_term(extra)])[:95]
+                if alt not in used_labels:
+                    candidate = alt
+                    break
+
+    used_labels.add(candidate)
+    return candidate, all_keywords[:6]
+
+
+def _preprocess_for_keyphrases(text: str) -> str:
+    """Strip URLs and insert sentence boundary markers so bigrams never cross punctuation or clauses."""
+    cleaned = re.sub(r"https?://\S+|www\.\S+", " _br_ ", text)
+    cleaned = re.sub(r"[,.;:!?()\[\]{}\n•◦▪‣/]+", " _br_ ", cleaned)
+    return cleaned
+
+
+def _is_clean_candidate_term(term: str) -> bool:
+    words = term.lower().split()
+    if not words:
+        return False
+    if any(w == "_br_" or w.startswith("_") for w in words):
+        return False
+    if len(words) == 1:
+        return words[0] not in BOOK_BOILERPLATE_STOPWORDS and len(words[0]) >= 3
+    # For bigrams: neither edge word may be a stopword/boilerplate, and words must be distinct
+    if words[0] in BOOK_BOILERPLATE_STOPWORDS or words[-1] in BOOK_BOILERPLATE_STOPWORDS:
+        return False
+    if words[0] == words[-1]:
+        return False
+    return True
 
 
 def extract_keywords_per_cluster(
     cluster_texts: List[str],
-    top_n: int = 5,
+    top_n: int = 6,
 ) -> Tuple[str, List[str]]:
     """Extract representative keywords and title from a single cluster's text using TF-IDF."""
     if not cluster_texts:
-        return "Topic General", []
+        return "Course Overview", []
 
     try:
+        prepped = [_preprocess_for_keyphrases(t) for t in cluster_texts]
         vec = TfidfVectorizer(
-            stop_words=list(BOOK_BOILERPLATE_STOPWORDS),
-            max_features=120,
+            stop_words=None,
+            max_features=300,
             ngram_range=(1, 2),
-            token_pattern=r"(?u)\b[a-zA-Z][a-zA-Z0-9-]{2,}\b",
+            sublinear_tf=True,
+            token_pattern=r"(?u)\b[a-zA-Z_][a-zA-Z0-9_-]{2,}\b",
         )
-        matrix = vec.fit_transform(cluster_texts)
+        matrix = vec.fit_transform(prepped)
         scores = np.asarray(matrix.sum(axis=0)).ravel()
-        features = np.array(vec.get_feature_names_out())
+        features = vec.get_feature_names_out()
 
         top_indices = np.argsort(scores)[::-1]
-        chosen: List[str] = []
+        ranked_terms: List[Tuple[str, float]] = []
         for idx in top_indices:
-            w = features[idx]
-            # Avoid selecting a unigram if a bigram containing it is already chosen (or vice versa)
-            if any(w in prev or prev in w for prev in chosen):
+            if scores[idx] <= 0:
+                break
+            term = str(features[idx])
+            if not _is_clean_candidate_term(term):
                 continue
-            chosen.append(w)
-            if len(chosen) >= top_n:
+            ranked_terms.append((term, float(scores[idx])))
+            if len(ranked_terms) >= 24:
                 break
 
-        label = " & ".join([_clean_label_term(w) for w in chosen[:2]]) if chosen else "General Topic"
-        return label[:95], chosen
+        used: Set[str] = set()
+        label, chosen = _build_label_from_ranked_terms(ranked_terms, used)
+        return label, chosen[:top_n]
     except Exception as e:
         logger.warning(f"Keyword extraction fallback: {e}")
         return "Study Module", ["study", "concepts", "overview"]
@@ -84,28 +438,28 @@ def extract_contrastive_keywords(
 ) -> List[Tuple[str, List[str]]]:
     """
     Extract distinctive keywords per cluster using cluster-pooled TF-IDF (c-TF-IDF)
-    so book-wide generic words do not dominate every topic label.
+    with genuine adjacent keyphrase prioritization so topic titles read cleanly.
     """
     if len(clusters_texts) <= 1:
         return [extract_keywords_per_cluster(t, top_n=top_n) for t in clusters_texts]
 
-    pooled_docs = [" ".join(texts) if texts else "" for texts in clusters_texts]
+    pooled_docs = [_preprocess_for_keyphrases(" _br_ ".join(texts)) if texts else "" for texts in clusters_texts]
     if all(not d.strip() for d in pooled_docs):
         return [("General Topic", []) for _ in clusters_texts]
 
     try:
         vec = TfidfVectorizer(
-            stop_words=list(BOOK_BOILERPLATE_STOPWORDS),
-            max_features=1500,
+            stop_words=None,
+            max_features=3000,
             ngram_range=(1, 2),
             sublinear_tf=True,
-            token_pattern=r"(?u)\b[a-zA-Z][a-zA-Z0-9-]{2,}\b",
+            token_pattern=r"(?u)\b[a-zA-Z_][a-zA-Z0-9_-]{2,}\b",
         )
         matrix = vec.fit_transform(pooled_docs)
-        features = np.array(vec.get_feature_names_out())
+        features = vec.get_feature_names_out()
 
         results: List[Tuple[str, List[str]]] = []
-        used_labels: set[str] = set()
+        used_labels: Set[str] = set()
 
         for row_idx in range(len(clusters_texts)):
             if not pooled_docs[row_idx].strip():
@@ -114,50 +468,91 @@ def extract_contrastive_keywords(
             row_scores = matrix[row_idx].toarray().ravel()
             top_indices = np.argsort(row_scores)[::-1]
 
-            chosen: List[str] = []
+            ranked_terms: List[Tuple[str, float]] = []
             for idx in top_indices:
                 if row_scores[idx] <= 0:
                     break
-                w = str(features[idx])
-                if any(w == prev or (len(w.split()) == 1 and w in prev.split()) or (len(prev.split()) == 1 and prev in w.split()) for prev in chosen):
+                term = str(features[idx])
+                if not _is_clean_candidate_term(term):
                     continue
-                chosen.append(w)
-                if len(chosen) >= top_n:
+                ranked_terms.append((term, float(row_scores[idx])))
+                if len(ranked_terms) >= 30:
                     break
 
-            if not chosen:
+            if not ranked_terms:
                 results.append(extract_keywords_per_cluster(clusters_texts[row_idx], top_n=top_n))
                 continue
 
-            # Pick 2 clean terms for title, ensuring uniqueness across topics
-            title_terms = chosen[:2]
-            candidate_label = " & ".join([_clean_label_term(w) for w in title_terms])[:95]
-            if candidate_label in used_labels and len(chosen) >= 3:
-                candidate_label = " & ".join([_clean_label_term(chosen[0]), _clean_label_term(chosen[2])])[:95]
-            used_labels.add(candidate_label)
-            results.append((candidate_label, chosen))
+            label, chosen = _build_label_from_ranked_terms(ranked_terms, used_labels)
+            results.append((label, chosen[:top_n]))
         return results
     except Exception as e:
         logger.warning(f"Contrastive keyword extraction fallback: {e}")
         return [extract_keywords_per_cluster(t, top_n=top_n) for t in clusters_texts]
 
 
-def _extract_topic_summary(member_chunks: List[Dict[str, Any]], centroid: Optional[np.ndarray], vectors: np.ndarray, member_indices: List[int]) -> str:
-    """Pick a clean representative sentence from the centroid-nearest chunk in the cluster."""
-    if not member_indices:
-        return ""
-    best_idx = member_indices[0]
-    if centroid is not None and vectors.shape[0] > max(member_indices):
-        member_vecs = vectors[member_indices]
-        dists = np.linalg.norm(member_vecs - centroid.reshape(1, -1), axis=1)
-        best_idx = member_indices[int(np.argmin(dists))]
+def _clean_toc_heading(raw_title: str) -> str:
+    title = re.sub(r"^(?:Chapter|Section|Unit|Module)\s+\d+[:.\s-]+", "", raw_title.strip(), flags=re.IGNORECASE)
+    title = re.sub(r"^\d+(?:\.\d+)*[:.\s-]+", "", title).strip()
+    title = re.sub(r"\s+\band\b\s+", " & ", title, flags=re.IGNORECASE)
+    return title[:95]
 
-    text = member_chunks[best_idx]["text_content"].strip()
-    sentences = [s.strip() for s in re.split(r"(?<=[.!?])\s+", text) if len(s.split()) >= 8]
-    if sentences:
-        snippet = " ".join(sentences[:2])
-        return snippet[:280] + ("..." if len(snippet) > 280 else "")
-    return text[:240] + ("..." if len(text) > 240 else "")
+
+def _match_dominant_toc_title(
+    member_chunks: List[Dict[str, Any]],
+    doc_tocs: Optional[Dict[str, List[Dict[str, Any]]]],
+    used_labels: Set[str],
+) -> Optional[str]:
+    """Use a clean PDF TOC chapter title when >= 70% of chunks clearly fall inside one multi-page section."""
+    if not doc_tocs or not member_chunks:
+        return None
+
+    # Build page ranges per TOC section for each doc
+    section_ranges_by_doc: Dict[str, List[Tuple[int, int, str]]] = {}
+    for doc_id, entries in doc_tocs.items():
+        top_entries = sorted(
+            [e for e in entries if e.get("title") and e.get("page")],
+            key=lambda e: int(e["page"]),
+        )
+        # Prefer level 1 headings when available
+        lvl1 = [e for e in top_entries if int(e.get("level", 1)) == 1]
+        chosen_entries = lvl1 if len(lvl1) >= 2 else top_entries
+        ranges: List[Tuple[int, int, str]] = []
+        for idx, entry in enumerate(chosen_entries):
+            start_p = int(entry["page"])
+            end_p = int(chosen_entries[idx + 1]["page"]) - 1 if idx + 1 < len(chosen_entries) else 10**6
+            # Only treat as a distinct multi-page chapter/section if it spans >= 2 pages
+            if end_p - start_p >= 1:
+                ranges.append((start_p, end_p, str(entry["title"])))
+        if ranges:
+            section_ranges_by_doc[doc_id] = ranges
+
+    if not section_ranges_by_doc:
+        return None
+
+    counts: Dict[str, int] = {}
+    matched_total = 0
+    for c in member_chunks:
+        doc_id = c.get("document_id")
+        page = c.get("page_number")
+        if not doc_id or not page or doc_id not in section_ranges_by_doc:
+            continue
+        for start_p, end_p, raw_title in section_ranges_by_doc[doc_id]:
+            if start_p <= int(page) <= end_p:
+                cleaned = _clean_toc_heading(raw_title)
+                if cleaned and cleaned.lower() not in _GENERIC_TOC_TITLES:
+                    counts[cleaned] = counts.get(cleaned, 0) + 1
+                    matched_total += 1
+                break
+
+    if not counts or matched_total == 0:
+        return None
+
+    best_title, best_count = max(counts.items(), key=lambda kv: kv[1])
+    if best_count / len(member_chunks) >= 0.70 and best_title not in used_labels:
+        used_labels.add(best_title)
+        return best_title
+    return None
 
 
 class TopicClusterer:
@@ -166,9 +561,8 @@ class TopicClusterer:
 
     def _choose_k_for_corpus(self, X: np.ndarray, n_chunks: int) -> Tuple[int, np.ndarray, Optional[np.ndarray], float]:
         """Select an appropriate cluster count K for anything from short notes to a full 1000-page book."""
-        if n_chunks <= 15:
-            k = min(settings.DEFAULT_N_CLUSTERS, max(2, n_chunks // 3))
-            k = min(k, n_chunks - 1)
+        if n_chunks < 6:
+            k = min(settings.DEFAULT_N_CLUSTERS, max(2, n_chunks // 2), n_chunks - 1)
             km = KMeans(n_clusters=k, init="k-means++", random_state=self.random_state, n_init=10)
             labels = km.fit_predict(X)
             sil = 0.0
@@ -179,19 +573,27 @@ class TopicClusterer:
                     sil = 0.0
             return k, labels, km.cluster_centers_, sil
 
-        # Adaptive range for books/large multi-document courses
-        ideal_mid = max(4, min(settings.MAX_BOOK_CLUSTERS, int(round(math.sqrt(n_chunks / 2.5)))))
-        candidates = sorted({
-            k for k in [
-                max(4, ideal_mid - 2),
-                ideal_mid,
-                min(settings.MAX_BOOK_CLUSTERS, ideal_mid + 2),
-                min(settings.MAX_BOOK_CLUSTERS, ideal_mid + 4),
-            ]
-            if 2 <= k < n_chunks - 1
-        })
-        if not candidates:
-            candidates = [min(settings.DEFAULT_N_CLUSTERS, n_chunks - 1)]
+        if n_chunks <= 15:
+            candidates = sorted({
+                k_val for k_val in range(2, min(5, n_chunks // 2) + 1)
+                if 2 <= k_val < n_chunks
+            })
+            if not candidates:
+                candidates = [min(2, n_chunks - 1)]
+        else:
+            # Adaptive range for books/large multi-document courses
+            ideal_mid = max(4, min(settings.MAX_BOOK_CLUSTERS, int(round(math.sqrt(n_chunks / 2.5)))))
+            candidates = sorted({
+                k for k in [
+                    max(4, ideal_mid - 2),
+                    ideal_mid,
+                    min(settings.MAX_BOOK_CLUSTERS, ideal_mid + 2),
+                    min(settings.MAX_BOOK_CLUSTERS, ideal_mid + 4),
+                ]
+                if 2 <= k < n_chunks - 1
+            })
+            if not candidates:
+                candidates = [min(settings.DEFAULT_N_CLUSTERS, n_chunks - 1)]
 
         # Subsample for silhouette evaluation on very large books (>900 chunks)
         eval_indices = None
@@ -219,8 +621,9 @@ class TopicClusterer:
                 except Exception:
                     sil = 0.0
 
-            # Gentle granularity preference so full books don't collapse into just 4 broad clusters on flat ties
-            objective = sil + 0.012 * min(k, 10)
+            # Gentle granularity preference so distinct subtopics don't collapse on flat silhouette plateaus
+            granularity_bonus = 0.018 * min(k, 4) if n_chunks <= 15 else 0.012 * min(k, 10)
+            objective = sil + granularity_bonus
             if objective > best_score:
                 best_score = objective
                 best_res = (k, labels, km.cluster_centers_, sil)
@@ -232,6 +635,7 @@ class TopicClusterer:
         self,
         chunks: List[Dict[str, Any]],
         n_clusters: Optional[int] = None,
+        doc_tocs: Optional[Dict[str, List[Dict[str, Any]]]] = None,
     ) -> Dict[str, Any]:
         """
         Cluster chunks into educational topics.
@@ -256,7 +660,7 @@ class TopicClusterer:
             logger.info(f"Corpus size ({n_chunks}) too small for K-Means clustering. Using single fallback topic.")
             texts = [c["text_content"] for c in chunks]
             label, words = extract_keywords_per_cluster(texts)
-            summary = texts[0][:240] + ("..." if len(texts[0]) > 240 else "") if texts else ""
+            summary = extract_topic_summary(chunks, keywords=words)
             return {
                 "status": "fallback",
                 "n_clusters": 1,
@@ -336,14 +740,24 @@ class TopicClusterer:
             cluster_groups.append((c_idx, member_indices, member_texts))
 
         labeled = extract_contrastive_keywords([grp[2] for grp in cluster_groups])
+        used_toc_labels: Set[str] = set()
 
         topics = []
         for out_idx, ((orig_idx, member_indices, _), (topic_label, keywords)) in enumerate(zip(cluster_groups, labeled)):
+            member_chunk_objs = [chunks[i] for i in member_indices]
+            toc_label = _match_dominant_toc_title(member_chunk_objs, doc_tocs, used_toc_labels)
+            final_label = toc_label or topic_label
             centroid = centers[orig_idx] if centers is not None and orig_idx < len(centers) else None
-            summary = _extract_topic_summary(chunks, centroid, X, member_indices)
+            summary = extract_topic_summary(
+                chunks,
+                keywords=keywords,
+                centroid=centroid,
+                vectors=X,
+                member_indices=member_indices,
+            )
             topics.append({
                 "cluster_index": out_idx,
-                "label": topic_label,
+                "label": final_label,
                 "keywords": ", ".join(keywords),
                 "summary": summary,
                 "chunk_indices": member_indices,

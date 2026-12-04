@@ -90,8 +90,20 @@ def _extract_page_text_ordered(page: pymupdf.Page) -> str:
 
     parts = []
     for b in ordered:
-        block_txt = re.sub(r"(?<!\n)\n(?!\n)", " ", b[4].strip())
-        parts.append(block_txt)
+        lines = [ln.strip() for ln in b[4].splitlines() if ln.strip()]
+        if not lines:
+            continue
+        merged: List[str] = []
+        for ln in lines:
+            is_bullet = bool(re.match(r"^(?:[•◦▪‣\-*]|\d+[.)])\s+", ln))
+            if merged and not is_bullet:
+                if len(merged[-1]) <= 70 and merged[-1].endswith(":"):
+                    merged.append(ln)
+                else:
+                    merged[-1] = f"{merged[-1]} {ln}"
+            else:
+                merged.append(ln)
+        parts.append("\n".join(merged))
     return "\n\n".join(parts)
 
 
@@ -275,7 +287,8 @@ def chunk_document(
         for p in raw_paragraphs:
             paragraphs.extend(_split_oversized_paragraph(p, target_words=target_words, max_words=max_words))
 
-        current_words: List[str] = []
+        current_paras: List[str] = []
+        current_word_count = 0
         current_start_char = 0
 
         for para in paragraphs:
@@ -284,48 +297,55 @@ def chunk_document(
                 continue
 
             # If adding this paragraph exceeds max_words (or target_words once already substantial), flush chunk
-            if (len(current_words) + len(para_words) > max_words and len(current_words) >= min_words) or (
-                len(current_words) >= target_words and len(current_words) + len(para_words) > int(target_words * 1.35)
+            if (current_word_count + len(para_words) > max_words and current_word_count >= min_words) or (
+                current_word_count >= target_words and current_word_count + len(para_words) > int(target_words * 1.35)
             ):
-                chunk_str = " ".join(current_words)
+                chunk_str = "\n\n".join(current_paras)
                 chunks.append({
                     "chunk_index": chunk_index,
                     "text_content": chunk_str,
-                    "word_count": len(current_words),
+                    "word_count": current_word_count,
                     "page_number": page_num,
                     "start_char": current_start_char,
                     "end_char": current_start_char + len(chunk_str),
                 })
                 chunk_index += 1
                 current_start_char += len(chunk_str) + 1
-                current_words = current_words[-overlap_words:] if overlap_words < len(current_words) else []
+                if overlap_words > 0 and overlap_words < current_word_count:
+                    tail_words = chunk_str.split()[-overlap_words:]
+                    current_paras = [" ".join(tail_words)]
+                    current_word_count = len(tail_words)
+                else:
+                    current_paras = []
+                    current_word_count = 0
 
-            current_words.extend(para_words)
+            current_paras.append(para)
+            current_word_count += len(para_words)
 
         # Flush any remaining words for the page
-        if len(current_words) >= min_words:
-            chunk_str = " ".join(current_words)
+        if current_word_count >= min_words:
+            chunk_str = "\n\n".join(current_paras)
             chunks.append({
                 "chunk_index": chunk_index,
                 "text_content": chunk_str,
-                "word_count": len(current_words),
+                "word_count": current_word_count,
                 "page_number": page_num,
                 "start_char": current_start_char,
                 "end_char": current_start_char + len(chunk_str),
             })
             chunk_index += 1
-        elif current_words and chunks:
+        elif current_paras and chunks:
             # Append short trailing fragment (e.g. from same or adjacent page) if within max bounds
             last_chunk = chunks[-1]
-            if last_chunk["word_count"] + len(current_words) <= max_words + 60:
-                last_chunk["text_content"] += " " + " ".join(current_words)
-                last_chunk["word_count"] += len(current_words)
+            if last_chunk["word_count"] + current_word_count <= max_words + 60:
+                last_chunk["text_content"] += "\n\n" + "\n\n".join(current_paras)
+                last_chunk["word_count"] += current_word_count
             else:
-                chunk_str = " ".join(current_words)
+                chunk_str = "\n\n".join(current_paras)
                 chunks.append({
                     "chunk_index": chunk_index,
                     "text_content": chunk_str,
-                    "word_count": len(current_words),
+                    "word_count": current_word_count,
                     "page_number": page_num,
                     "start_char": current_start_char,
                     "end_char": current_start_char + len(chunk_str),

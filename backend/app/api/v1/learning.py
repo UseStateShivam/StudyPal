@@ -1,14 +1,14 @@
 """Learning and Progress API router: mastery overviews, time-series progress data, and topic history."""
 
 import json
-from typing import List, Dict, Any
+from typing import List, Dict, Any, Optional
 from fastapi import APIRouter, Depends
 from sqlalchemy.orm import Session
 from app.db.session import get_db
 from app.db.models import Course, LearnerTopicState, QuizAttempt, Topic, User
 from app.schemas import CourseProgressOverview, LearnerTopicStateOut
-from app.dependencies import get_current_user, get_user_course
-from app.core.exceptions import EntityNotFoundException, ForbiddenCourseAccessException
+from app.dependencies import get_current_user, get_user_course, get_explicit_authenticated_user
+from app.core.exceptions import EntityNotFoundException
 from app.ml.learner.weakness_predictor import WeaknessPredictor, extract_attempt_features
 from app.config import settings
 
@@ -18,7 +18,7 @@ router = APIRouter(tags=["Learning & Progress"])
 @router.get("/courses/{course_id}/progress", response_model=CourseProgressOverview)
 def get_course_progress(
     course: Course = Depends(get_user_course),
-    current_user: User = Depends(get_current_user),
+    explicit_user: Optional[User] = Depends(get_explicit_authenticated_user),
     db: Session = Depends(get_db),
 ):
     """
@@ -26,18 +26,16 @@ def get_course_progress(
     Honest reporting: returns empty trends when student has no attempts, never fake data.
     """
     topics = db.query(Topic).filter(Topic.course_id == course.id).order_by(Topic.cluster_index.asc()).all()
-    states = db.query(LearnerTopicState).filter(
-        LearnerTopicState.course_id == course.id,
-        LearnerTopicState.user_id == current_user.id,
-    ).all()
+    state_q = db.query(LearnerTopicState).filter(LearnerTopicState.course_id == course.id)
+    attempt_q = db.query(QuizAttempt).filter(QuizAttempt.course_id == course.id)
+    if explicit_user is not None:
+        state_q = state_q.filter(LearnerTopicState.user_id == explicit_user.id)
+        attempt_q = attempt_q.filter(QuizAttempt.user_id == explicit_user.id)
+
+    states = state_q.order_by(LearnerTopicState.updated_at.asc()).all()
     state_by_topic = {s.topic_id: s for s in states}
 
-    attempts = (
-        db.query(QuizAttempt)
-        .filter(QuizAttempt.course_id == course.id, QuizAttempt.user_id == current_user.id)
-        .order_by(QuizAttempt.attempted_at.asc())
-        .all()
-    )
+    attempts = attempt_q.order_by(QuizAttempt.attempted_at.asc()).all()
 
     predictor = WeaknessPredictor()
     attempt_dicts = [
@@ -113,13 +111,14 @@ def get_course_progress(
     overall_accuracy = (correct_attempts / total_attempts * 100.0) if total_attempts > 0 else 0.0
     overall_mastery = (total_mastery_sum / topics_with_state) if topics_with_state > 0 else settings.BKT_P_L0
 
+    quiz_session_q = db.query(QuizAttempt.session_id).filter(QuizAttempt.course_id == course.id)
+    if explicit_user is not None:
+        quiz_session_q = quiz_session_q.filter(QuizAttempt.user_id == explicit_user.id)
+
     return CourseProgressOverview(
         course_id=course.id,
         overall_mastery=round(overall_mastery, 4),
-        total_quizzes_taken=db.query(QuizAttempt.session_id).filter(
-            QuizAttempt.course_id == course.id,
-            QuizAttempt.user_id == current_user.id,
-        ).distinct().count(),
+        total_quizzes_taken=quiz_session_q.distinct().count(),
         total_questions_answered=total_attempts,
         overall_accuracy=round(overall_accuracy, 2),
         weakness_model_status=weakness_status,
@@ -131,21 +130,18 @@ def get_course_progress(
 @router.get("/topics/{topic_id}/mastery-history")
 def get_topic_mastery_history(
     topic_id: str,
-    current_user: User = Depends(get_current_user),
+    explicit_user: Optional[User] = Depends(get_explicit_authenticated_user),
     db: Session = Depends(get_db),
 ):
     """Get the granular BKT mastery progression for a single topic."""
     topic = db.query(Topic).filter(Topic.id == topic_id).first()
     if not topic:
         raise EntityNotFoundException("Topic", topic_id)
-    course = db.query(Course).filter(Course.id == topic.course_id, Course.owner_id == current_user.id).first()
-    if not course:
-        raise ForbiddenCourseAccessException(topic.course_id)
 
-    state = db.query(LearnerTopicState).filter(
-        LearnerTopicState.topic_id == topic_id,
-        LearnerTopicState.user_id == current_user.id,
-    ).first()
+    state_q = db.query(LearnerTopicState).filter(LearnerTopicState.topic_id == topic_id)
+    if explicit_user is not None:
+        state_q = state_q.filter(LearnerTopicState.user_id == explicit_user.id)
+    state = state_q.order_by(LearnerTopicState.updated_at.desc()).first()
 
     if not state:
         return {"topic_id": topic_id, "label": topic.label, "history": []}

@@ -50,6 +50,8 @@ export interface DocumentItem {
 
 export interface DocumentChunkItem {
   id: string;
+  document_id?: string;
+  document_title?: string;
   chunk_index: number;
   text_content: string;
   page_number?: number;
@@ -83,9 +85,32 @@ export interface TopicItem {
   created_at: string;
 }
 
+export interface TopicKeyPoint {
+  text: string;
+  document_id: string;
+  document_title: string;
+  page_number?: number;
+}
+
+export interface TopicDocumentContribution {
+  document_id: string;
+  document_title: string;
+  chunk_count: number;
+  page_start?: number;
+  page_end?: number;
+}
+
 export interface TopicRelatedContent {
   topic_id: string;
   label: string;
+  summary?: string;
+  keywords?: string[];
+  total_chunks?: number;
+  page_start?: number;
+  page_end?: number;
+  question_count?: number;
+  key_points?: TopicKeyPoint[];
+  document_breakdown?: TopicDocumentContribution[];
   representative_chunks: DocumentChunkItem[];
   contributing_documents: string[];
 }

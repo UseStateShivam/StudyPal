@@ -62,13 +62,13 @@ export const DashboardPage: React.FC = () => {
     }
   }, [activeCourse?.id, loadCourseOverview]);
 
+  const hasPending = documents.some(
+    (d) => d.processing_status === 'pending' || d.processing_status === 'processing'
+  );
+
   // Poll if any document in the active course is still extracting/indexing
   useEffect(() => {
-    if (!activeCourse?.id) return;
-    const hasPending = documents.some(
-      (d) => d.processing_status === 'pending' || d.processing_status === 'processing'
-    );
-    if (!hasPending) return;
+    if (!activeCourse?.id || !hasPending) return;
 
     const timer = setInterval(async () => {
       try {
@@ -84,10 +84,10 @@ export const DashboardPage: React.FC = () => {
       } catch (e) {
         console.error(e);
       }
-    }, 2000);
+    }, 1500);
 
     return () => clearInterval(timer);
-  }, [activeCourse?.id, documents, refreshCourses, loadCourseOverview]);
+  }, [activeCourse?.id, hasPending, refreshCourses, loadCourseOverview]);
 
   const handleQuickCreate = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -193,10 +193,16 @@ export const DashboardPage: React.FC = () => {
 
         <div className="flex flex-wrap items-center gap-2.5 shrink-0">
           <Link
-            to="/search"
+            to="/courses?new=1"
             className="px-3.5 py-2 text-xs font-semibold border border-hairline bg-surface hover:bg-rail text-ink rounded-md transition"
           >
-            Search Book
+            + New Course
+          </Link>
+          <Link
+            to="/topics"
+            className="px-3.5 py-2 text-xs font-semibold border border-hairline bg-surface hover:bg-rail text-ink rounded-md transition"
+          >
+            Extracted Topics
           </Link>
           <Link
             to="/quiz"

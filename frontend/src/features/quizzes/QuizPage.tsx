@@ -4,12 +4,13 @@ import { api, getApiErrorMessage } from '../../lib/api';
 import { useCourses } from '../../context/CourseContext';
 import {
   TopicItem,
+  DocumentItem,
   QuizSession,
   QuizAnswerResult,
   QuizHistoryItem,
   QuizGenerateResult,
 } from '../../types';
-import { CheckCircle2, XCircle, ArrowRight, RotateCcw, RefreshCw } from 'lucide-react';
+import { CheckCircle2, XCircle, ArrowRight, RotateCcw, RefreshCw, Clock, Layers } from 'lucide-react';
 
 const OPTION_LETTERS = ['A', 'B', 'C', 'D', 'E', 'F'];
 
@@ -19,6 +20,7 @@ export const QuizPage: React.FC = () => {
   const urlTopicId = searchParams.get('topicId') || '';
 
   const [topics, setTopics] = useState<TopicItem[]>([]);
+  const [docs, setDocs] = useState<DocumentItem[]>([]);
   const [history, setHistory] = useState<QuizHistoryItem[]>([]);
   const [selectedTopicId, setSelectedTopicId] = useState<string>(urlTopicId);
   const [questionCount, setQuestionCount] = useState<number>(5);
@@ -35,7 +37,10 @@ export const QuizPage: React.FC = () => {
     topicUpdates: Record<string, number>;
   } | null>(null);
 
+  const [loadingSetup, setLoadingSetup] = useState(false);
   const [loading, setLoading] = useState(false);
+  const [submittingAnswer, setSubmittingAnswer] = useState(false);
+  const [completingSession, setCompletingSession] = useState(false);
   const [generating, setGenerating] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
@@ -47,13 +52,16 @@ export const QuizPage: React.FC = () => {
   }, [urlTopicId]);
 
   const loadQuizSetupData = useCallback(async (courseId: string) => {
+    setLoadingSetup(true);
     try {
-      const [tRes, hRes] = await Promise.all([
+      const [tRes, hRes, dRes] = await Promise.all([
         api.get<TopicItem[]>(`/courses/${courseId}/topics`),
         api.get<QuizHistoryItem[]>(`/courses/${courseId}/quiz-history`),
+        api.get<DocumentItem[]>(`/courses/${courseId}/documents`),
       ]);
       setTopics(tRes.data);
       setHistory(hRes.data);
+      setDocs(dRes.data);
       if (urlTopicId && tRes.data.some((t) => t.id === urlTopicId)) {
         setSelectedTopicId(urlTopicId);
       } else {
@@ -61,6 +69,8 @@ export const QuizPage: React.FC = () => {
       }
     } catch (e) {
       console.error(e);
+    } finally {
+      setLoadingSetup(false);
     }
   }, [urlTopicId]);
 
@@ -72,8 +82,37 @@ export const QuizPage: React.FC = () => {
     setNotice(null);
     if (activeCourse?.id) {
       loadQuizSetupData(activeCourse.id);
+    } else {
+      setTopics([]);
+      setDocs([]);
+      setHistory([]);
     }
   }, [activeCourse?.id, loadQuizSetupData]);
+
+  const hasBusyDocs = docs.some(
+    (d) => d.processing_status === 'pending' || d.processing_status === 'processing'
+  );
+
+  // Auto-poll if any document is still being indexed in background
+  useEffect(() => {
+    if (!activeCourse?.id || !hasBusyDocs) return;
+    const timer = setInterval(async () => {
+      try {
+        const dRes = await api.get<DocumentItem[]>(`/courses/${activeCourse.id}/documents`);
+        setDocs(dRes.data);
+        const stillBusy = dRes.data.some(
+          (d) => d.processing_status === 'pending' || d.processing_status === 'processing'
+        );
+        if (!stillBusy) {
+          await refreshCourses(activeCourse.id);
+          await loadQuizSetupData(activeCourse.id);
+        }
+      } catch (e) {
+        console.error(e);
+      }
+    }, 1500);
+    return () => clearInterval(timer);
+  }, [activeCourse?.id, hasBusyDocs, refreshCourses, loadQuizSetupData]);
 
   const handleGenerateQuestions = async () => {
     if (!activeCourse) return;
@@ -121,8 +160,9 @@ export const QuizPage: React.FC = () => {
   };
 
   const handleSubmitAnswer = async () => {
-    if (!session || selectedOption === null) return;
+    if (!session || selectedOption === null || submittingAnswer) return;
     const currentQ = session.questions[currentIdx];
+    setSubmittingAnswer(true);
     setError(null);
     try {
       const res = await api.post<QuizAnswerResult>(`/quiz-sessions/${session.session_id}/answers`, {
@@ -132,16 +172,19 @@ export const QuizPage: React.FC = () => {
       setAnswerResult(res.data);
     } catch (err) {
       setError(getApiErrorMessage(err, 'Failed to submit answer.'));
+    } finally {
+      setSubmittingAnswer(false);
     }
   };
 
   const handleNextQuestion = async () => {
-    if (!session) return;
+    if (!session || completingSession) return;
     if (currentIdx + 1 < session.questions.length) {
       setCurrentIdx(currentIdx + 1);
       setSelectedOption(null);
       setAnswerResult(null);
     } else {
+      setCompletingSession(true);
       try {
         const res = await api.post(`/quiz-sessions/${session.session_id}/submit`);
         setScoreSummary({
@@ -152,10 +195,13 @@ export const QuizPage: React.FC = () => {
         });
         setIsCompleted(true);
         if (activeCourse) {
-          loadQuizSetupData(activeCourse.id);
+          await loadQuizSetupData(activeCourse.id);
+          await refreshCourses(activeCourse.id);
         }
       } catch (err) {
         setError(getApiErrorMessage(err, 'Failed to finalize quiz session.'));
+      } finally {
+        setCompletingSession(false);
       }
     }
   };
@@ -206,16 +252,16 @@ export const QuizPage: React.FC = () => {
               New Quiz Session
             </button>
             <Link
+              to="/topics"
+              className="px-4 py-2 border border-hairline bg-paper hover:bg-rail text-ink text-xs font-semibold rounded-md transition"
+            >
+              Review Extracted Topics
+            </Link>
+            <Link
               to="/progress"
               className="px-4 py-2 border border-hairline bg-paper hover:bg-rail text-ink text-xs font-semibold rounded-md transition"
             >
               View Mastery Progress
-            </Link>
-            <Link
-              to="/recommendations"
-              className="px-4 py-2 border border-hairline bg-paper hover:bg-rail text-ink text-xs font-semibold rounded-md transition"
-            >
-              Updated Revision Plan
             </Link>
           </div>
         </div>
@@ -282,7 +328,7 @@ export const QuizPage: React.FC = () => {
                 <button
                   key={i}
                   type="button"
-                  disabled={Boolean(answerResult)}
+                  disabled={Boolean(answerResult) || submittingAnswer}
                   onClick={() => setSelectedOption(i)}
                   className={`w-full text-left p-3.5 rounded-md border text-sm transition flex items-center justify-between gap-3 ${style}`}
                 >
@@ -337,18 +383,23 @@ export const QuizPage: React.FC = () => {
               <button
                 type="button"
                 onClick={handleSubmitAnswer}
-                disabled={selectedOption === null}
+                disabled={selectedOption === null || submittingAnswer}
                 className="px-5 py-2 bg-cobalt-700 hover:bg-cobalt-800 text-white font-semibold text-sm rounded-md transition disabled:opacity-40"
               >
-                Check Answer
+                {submittingAnswer ? 'Checking...' : 'Check Answer'}
               </button>
             ) : (
               <button
                 type="button"
                 onClick={handleNextQuestion}
-                className="inline-flex items-center gap-1.5 px-5 py-2 bg-cobalt-700 hover:bg-cobalt-800 text-white font-semibold text-sm rounded-md transition"
+                disabled={completingSession}
+                className="inline-flex items-center gap-1.5 px-5 py-2 bg-cobalt-700 hover:bg-cobalt-800 text-white font-semibold text-sm rounded-md transition disabled:opacity-50"
               >
-                {currentIdx + 1 < session.total_questions ? 'Next Question' : 'Finish & View Score'}
+                {completingSession
+                  ? 'Finalizing...'
+                  : currentIdx + 1 < session.total_questions
+                  ? 'Next Question'
+                  : 'Finish & View Score'}
                 <ArrowRight className="w-4 h-4" />
               </button>
             )}
@@ -359,39 +410,91 @@ export const QuizPage: React.FC = () => {
   }
 
   // Setup & History View
-  const hasContent = (activeCourse?.chunk_count ?? 0) > 0 || (activeCourse?.question_count ?? 0) > 0;
+  const hasReadyDocs = docs.some((d) => d.processing_status === 'completed');
+  const hasContent =
+    topics.length > 0 ||
+    hasReadyDocs ||
+    (activeCourse?.chunk_count ?? 0) > 0 ||
+    (activeCourse?.question_count ?? 0) > 0;
 
   return (
     <div className="space-y-6">
-      <div className="pb-5 border-b border-hairline">
-        <p className="text-xs font-mono uppercase tracking-wider text-ink-subtle">Self-Testing</p>
-        <h1 className="font-serif text-3xl font-medium text-ink tracking-tight mt-1">
-          Practice Quizzes from Your Course Material
-        </h1>
-        <p className="text-sm text-ink-muted mt-1">
-          Questions are extracted directly from your uploaded book pages with source citations.
-          Each response updates Bayesian Knowledge Tracing mastery on the server.
-        </p>
+      <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-4 pb-5 border-b border-hairline">
+        <div>
+          <p className="text-xs font-mono uppercase tracking-wider text-ink-subtle">Self-Testing</p>
+          <h1 className="font-serif text-3xl font-medium text-ink tracking-tight mt-1">
+            Practice Quizzes from Your Course Material
+          </h1>
+          <p className="text-sm text-ink-muted mt-1">
+            Questions are extracted directly from your uploaded PDFs with page citations.
+            Each answer updates your Bayesian Knowledge Tracing mastery live.
+          </p>
+        </div>
+
+        {topics.length > 0 && (
+          <Link
+            to="/topics"
+            className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium border border-hairline bg-surface hover:bg-rail text-ink rounded-md transition shrink-0"
+          >
+            <Layers className="w-3.5 h-3.5 text-cobalt-700" />
+            View Extracted Topics
+          </Link>
+        )}
       </div>
 
-      {!activeCourse ? (
-        <div className="bg-surface border border-hairline rounded-lg p-10 text-center text-sm text-ink-subtle">
-          Create or select a course first.
+      {hasBusyDocs && (
+        <div className="bg-amber-50/70 border border-amber-200 rounded-lg p-4 space-y-2">
+          <div className="flex items-center gap-2 text-xs font-semibold text-amber-900">
+            <Clock className="w-4 h-4 animate-spin text-amber-700" />
+            <span>Indexing PDFs and extracting quiz questions...</span>
+          </div>
+          {docs
+            .filter((d) => d.processing_status === 'pending' || d.processing_status === 'processing')
+            .map((d) => (
+              <div key={d.id} className="space-y-1">
+                <div className="flex items-center justify-between text-xs text-amber-900">
+                  <span className="truncate">{d.original_filename}</span>
+                  <span className="font-mono">
+                    {d.processing_stage || 'Processing...'} ({d.progress_pct}%)
+                  </span>
+                </div>
+                <div className="w-full h-1.5 bg-amber-100 rounded-full overflow-hidden">
+                  <div
+                    className="h-full bg-cobalt-700 transition-all duration-300"
+                    style={{ width: `${Math.max(5, d.progress_pct)}%` }}
+                  />
+                </div>
+              </div>
+            ))}
         </div>
-      ) : !hasContent ? (
+      )}
+
+      {!activeCourse ? (
+        <div className="bg-surface border border-hairline rounded-lg p-10 text-center space-y-3">
+          <p className="text-sm font-medium text-ink">Create or select a course first</p>
+          <Link
+            to="/courses"
+            className="inline-flex items-center px-3.5 py-2 bg-cobalt-700 text-white text-xs font-semibold rounded-md hover:bg-cobalt-800"
+          >
+            Go to Courses &amp; PDFs
+          </Link>
+        </div>
+      ) : loadingSetup && !hasContent ? (
+        <div className="py-16 text-center text-sm text-ink-subtle">Loading course quiz bank...</div>
+      ) : !hasContent && !hasBusyDocs ? (
         <div className="bg-surface border border-hairline rounded-lg p-10 text-center space-y-3">
           <p className="text-sm font-medium text-ink">No indexed book or notes found in this course</p>
           <p className="text-xs text-ink-subtle">
-            Upload a PDF book or lecture notes in the Library first — quiz questions will be extracted automatically.
+            Upload one or more PDFs in Courses &amp; PDFs first — topics and quiz questions will be extracted automatically.
           </p>
           <Link
             to="/courses"
             className="inline-flex items-center px-3.5 py-2 bg-cobalt-700 text-white text-xs font-semibold rounded-md hover:bg-cobalt-800"
           >
-            Upload Book / Notes
+            Upload PDFs
           </Link>
         </div>
-      ) : (
+      ) : hasContent ? (
         <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
           {/* Quiz Launcher */}
           <div className="lg:col-span-6 bg-surface border border-hairline rounded-lg p-6 space-y-5">
@@ -419,7 +522,7 @@ export const QuizPage: React.FC = () => {
                   onChange={(e) => setSelectedTopicId(e.target.value)}
                   className="w-full px-3 py-2 bg-paper border border-hairline rounded-md text-sm text-ink focus:outline-none focus:border-cobalt-600"
                 >
-                  <option value="">All Topics (Mixed Review)</option>
+                  <option value="">All Extracted Topics (Mixed Review)</option>
                   {topics.map((t) => (
                     <option key={t.id} value={t.id}>
                       {t.label} ({t.question_count ?? 0} questions)
@@ -468,7 +571,7 @@ export const QuizPage: React.FC = () => {
                 className="inline-flex items-center gap-1.5 px-3.5 py-2.5 border border-hairline bg-paper hover:bg-rail text-ink text-xs font-medium rounded-md transition disabled:opacity-50"
               >
                 <RefreshCw className={`w-3.5 h-3.5 ${generating ? 'animate-spin' : ''}`} />
-                {generating ? 'Extracting...' : 'Generate More from Book'}
+                {generating ? 'Extracting...' : 'Generate More from PDFs'}
               </button>
             </div>
           </div>
@@ -508,7 +611,7 @@ export const QuizPage: React.FC = () => {
             )}
           </div>
         </div>
-      )}
+      ) : null}
     </div>
   );
 };

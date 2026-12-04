@@ -2,7 +2,6 @@ import React from 'react';
 import { BrowserRouter, Routes, Route, Navigate } from 'react-router-dom';
 import { Layout } from './components/Layout';
 import { CourseProvider } from './context/CourseContext';
-import { AuthPage } from './features/auth/AuthPage';
 import { DashboardPage } from './features/dashboard/DashboardPage';
 import { CoursesPage } from './features/courses/CoursesPage';
 import { TopicsPage } from './features/topics/TopicsPage';
@@ -11,11 +10,7 @@ import { QuizPage } from './features/quizzes/QuizPage';
 import { ProgressPage } from './features/progress/ProgressPage';
 import { RecommendationsPage } from './features/recommendations/RecommendationsPage';
 
-const ProtectedRoute: React.FC<{ children: React.ReactNode }> = ({ children }) => {
-  const token = localStorage.getItem('studypal_token');
-  if (!token) {
-    return <Navigate to="/login" replace />;
-  }
+const WorkspaceShell: React.FC<{ children: React.ReactNode }> = ({ children }) => {
   return (
     <CourseProvider>
       <Layout>{children}</Layout>
@@ -27,61 +22,61 @@ export const App: React.FC = () => {
   return (
     <BrowserRouter>
       <Routes>
-        <Route path="/login" element={<AuthPage />} />
+        <Route path="/login" element={<Navigate to="/dashboard" replace />} />
         <Route
           path="/dashboard"
           element={
-            <ProtectedRoute>
+            <WorkspaceShell>
               <DashboardPage />
-            </ProtectedRoute>
+            </WorkspaceShell>
           }
         />
         <Route
           path="/courses"
           element={
-            <ProtectedRoute>
+            <WorkspaceShell>
               <CoursesPage />
-            </ProtectedRoute>
+            </WorkspaceShell>
           }
         />
         <Route
           path="/topics"
           element={
-            <ProtectedRoute>
+            <WorkspaceShell>
               <TopicsPage />
-            </ProtectedRoute>
+            </WorkspaceShell>
           }
         />
         <Route
           path="/search"
           element={
-            <ProtectedRoute>
+            <WorkspaceShell>
               <SearchPage />
-            </ProtectedRoute>
+            </WorkspaceShell>
           }
         />
         <Route
           path="/quiz"
           element={
-            <ProtectedRoute>
+            <WorkspaceShell>
               <QuizPage />
-            </ProtectedRoute>
+            </WorkspaceShell>
           }
         />
         <Route
           path="/progress"
           element={
-            <ProtectedRoute>
+            <WorkspaceShell>
               <ProgressPage />
-            </ProtectedRoute>
+            </WorkspaceShell>
           }
         />
         <Route
           path="/recommendations"
           element={
-            <ProtectedRoute>
+            <WorkspaceShell>
               <RecommendationsPage />
-            </ProtectedRoute>
+            </WorkspaceShell>
           }
         />
         <Route path="*" element={<Navigate to="/dashboard" replace />} />

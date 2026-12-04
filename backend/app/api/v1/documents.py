@@ -12,7 +12,7 @@ from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import FileResponse
 from sqlalchemy.orm import Session
 from app.db.session import get_db, SessionLocal
-from app.db.models import Document, DocumentChunk, Course, User
+from app.db.models import Document, DocumentChunk, Course
 from app.schemas import (
     DocumentOut,
     DocumentStatusOut,
@@ -20,14 +20,13 @@ from app.schemas import (
     DocumentChunksPageOut,
     DocumentOutlineItem,
 )
-from app.dependencies import get_current_user, get_user_course
+from app.dependencies import get_user_course
 from app.config import settings
 from app.logging_config import logger
 from app.core.exceptions import (
     EntityNotFoundException,
     UnsupportedFileFormatException,
     StudyPalException,
-    ForbiddenCourseAccessException,
 )
 from app.ml.ingestion.chunker import (
     extract_pdf_book,
@@ -35,7 +34,7 @@ from app.ml.ingestion.chunker import (
     chunk_document,
 )
 from app.ml.content.retrieval import retrieval_engine
-from app.services.course_indexing import sync_course_topics_and_quizzes
+from app.services.course_indexing import sync_course_topics_and_quizzes, get_course_lock
 
 router = APIRouter(tags=["Documents"])
 
@@ -69,13 +68,10 @@ def _to_document_out(doc: Document) -> DocumentOut:
     )
 
 
-def _get_owned_document(document_id: str, current_user: User, db: Session) -> Document:
+def _get_document_or_404(document_id: str, db: Session) -> Document:
     doc = db.query(Document).filter(Document.id == document_id).first()
     if not doc:
         raise EntityNotFoundException("Document", document_id)
-    course = db.query(Course).filter(Course.id == doc.course_id, Course.owner_id == current_user.id).first()
-    if not course:
-        raise ForbiddenCourseAccessException(doc.course_id)
     return doc
 
 
@@ -89,126 +85,138 @@ def process_document_pipeline(document_id: str):
     """
     Background worker function for whole-book extraction, chunking, batched embedding generation,
     topic clustering, and automatic book-grounded quiz generation.
+    Serialized per course so multi-PDF uploads never collide on SQLite or topic clustering.
     """
-    db: Session = SessionLocal()
+    db_lookup: Session = SessionLocal()
     try:
-        doc = db.query(Document).filter(Document.id == document_id).first()
-        if not doc:
+        doc_info = db_lookup.query(Document.course_id).filter(Document.id == document_id).first()
+        if not doc_info:
             logger.error(f"Worker cannot find document {document_id}")
             return
+        course_id = doc_info[0]
+    finally:
+        db_lookup.close()
 
-        doc.processing_status = "processing"
-        doc.processing_stage = "Starting extraction..."
-        doc.progress_pct = 5
-        doc.error_message = None
-        db.commit()
+    with get_course_lock(course_id):
+        db: Session = SessionLocal()
+        try:
+            doc = db.query(Document).filter(Document.id == document_id).first()
+            if not doc:
+                logger.error(f"Worker cannot find document {document_id}")
+                return
 
-        storage_path = Path(doc.storage_identifier)
-        if not storage_path.exists():
-            doc.processing_status = "failed"
-            doc.processing_stage = "Failed"
-            doc.error_message = "Uploaded file was missing from local storage."
+            doc.processing_status = "processing"
+            doc.processing_stage = "Starting extraction..."
+            doc.progress_pct = 5
+            doc.error_message = None
             db.commit()
-            return
 
-        # 1. Extraction (with page-level progress updates for large books)
-        def on_extract_progress(done_pages: int, total_pages: int):
-            pct = 5 + int((done_pages / max(1, total_pages)) * 20)
-            _update_stage(db, doc, f"Extracting text (page {done_pages}/{total_pages})", pct)
+            storage_path = Path(doc.storage_identifier)
+            if not storage_path.exists():
+                doc.processing_status = "failed"
+                doc.processing_stage = "Failed"
+                doc.error_message = "Uploaded file was missing from local storage."
+                db.commit()
+                return
 
-        if doc.file_type == "pdf":
-            book_data = extract_pdf_book(storage_path, on_progress=on_extract_progress)
-            pages = book_data["pages"]
-            doc.total_pages = book_data["total_pages"]
-            doc.toc_json = json.dumps(book_data["toc"]) if book_data["toc"] else None
-            db.commit()
-        else:
-            pages = extract_text_from_txt(storage_path)
-            doc.total_pages = 1
+            # 1. Extraction (with page-level progress updates for large books)
+            def on_extract_progress(done_pages: int, total_pages: int):
+                pct = 5 + int((done_pages / max(1, total_pages)) * 20)
+                _update_stage(db, doc, f"Extracting text (page {done_pages}/{total_pages})", pct)
 
-        total_extracted_words = sum(len(p["text"].split()) for p in pages)
-        if total_extracted_words == 0:
-            doc.processing_status = "failed"
-            doc.processing_stage = "Failed"
-            doc.error_message = "No extractable text found. Scanned or image-only PDFs require OCR, which is not supported."
-            db.commit()
-            return
+            if doc.file_type == "pdf":
+                book_data = extract_pdf_book(storage_path, on_progress=on_extract_progress)
+                pages = book_data["pages"]
+                doc.total_pages = book_data["total_pages"]
+                doc.toc_json = json.dumps(book_data["toc"]) if book_data["toc"] else None
+                db.commit()
+            else:
+                pages = extract_text_from_txt(storage_path)
+                doc.total_pages = 1
 
-        # 2. Chunking
-        _update_stage(db, doc, "Segmenting book into passages...", 28)
-        raw_chunks = chunk_document(pages)
-        if not raw_chunks:
-            doc.processing_status = "failed"
-            doc.processing_stage = "Failed"
-            doc.error_message = "Document text was too short to produce valid semantic chunks."
-            db.commit()
-            return
+            total_extracted_words = sum(len(p["text"].split()) for p in pages)
+            if total_extracted_words == 0:
+                doc.processing_status = "failed"
+                doc.processing_stage = "Failed"
+                doc.error_message = "No extractable text found. Scanned or image-only PDFs require OCR, which is not supported."
+                db.commit()
+                return
 
-        # 3. Dense Embeddings (batched for whole books)
-        chunk_texts = [c["text_content"] for c in raw_chunks]
-        total_chunks = len(chunk_texts)
-        _update_stage(db, doc, f"Embedding 0/{total_chunks} passages...", 32)
+            # 2. Chunking
+            _update_stage(db, doc, "Segmenting document into passages...", 28)
+            raw_chunks = chunk_document(pages)
+            if not raw_chunks:
+                doc.processing_status = "failed"
+                doc.processing_stage = "Failed"
+                doc.error_message = "Document text was too short to produce valid semantic chunks."
+                db.commit()
+                return
 
-        def on_embed_progress(done: int, total: int):
-            pct = 32 + int((done / max(1, total)) * 45)
-            _update_stage(db, doc, f"Embedding passages ({done}/{total})...", pct)
+            # 3. Dense Embeddings (batched for whole books)
+            chunk_texts = [c["text_content"] for c in raw_chunks]
+            total_chunks = len(chunk_texts)
+            _update_stage(db, doc, f"Embedding 0/{total_chunks} passages...", 32)
 
-        embeddings = retrieval_engine.encode_embeddings(
-            chunk_texts,
-            batch_size=64,
-            on_progress=on_embed_progress,
-        )
+            def on_embed_progress(done: int, total: int):
+                pct = 32 + int((done / max(1, total)) * 45)
+                _update_stage(db, doc, f"Embedding passages ({done}/{total})...", pct)
 
-        # 4. Save Chunks to Database in batches
-        _update_stage(db, doc, f"Indexing {total_chunks} passages...", 80)
-        batch_records: List[DocumentChunk] = []
-        for i, c in enumerate(raw_chunks):
-            batch_records.append(
-                DocumentChunk(
-                    document_id=doc.id,
-                    course_id=doc.course_id,
-                    chunk_index=c["chunk_index"],
-                    text_content=c["text_content"],
-                    word_count=c["word_count"],
-                    page_number=c.get("page_number"),
-                    start_char=c.get("start_char"),
-                    end_char=c.get("end_char"),
-                    embedding_vector=json.dumps(embeddings[i]),
-                )
+            embeddings = retrieval_engine.encode_embeddings(
+                chunk_texts,
+                batch_size=64,
+                on_progress=on_embed_progress,
             )
-            if len(batch_records) >= 250:
+
+            # 4. Save Chunks to Database in batches
+            _update_stage(db, doc, f"Indexing {total_chunks} passages...", 80)
+            batch_records: List[DocumentChunk] = []
+            for i, c in enumerate(raw_chunks):
+                batch_records.append(
+                    DocumentChunk(
+                        document_id=doc.id,
+                        course_id=doc.course_id,
+                        chunk_index=c["chunk_index"],
+                        text_content=c["text_content"],
+                        word_count=c["word_count"],
+                        page_number=c.get("page_number"),
+                        start_char=c.get("start_char"),
+                        end_char=c.get("end_char"),
+                        embedding_vector=json.dumps(embeddings[i]),
+                    )
+                )
+                if len(batch_records) >= 250:
+                    db.add_all(batch_records)
+                    db.flush()
+                    batch_records.clear()
+
+            if batch_records:
                 db.add_all(batch_records)
                 db.flush()
-                batch_records.clear()
 
-        if batch_records:
-            db.add_all(batch_records)
-            db.flush()
+            doc.chunk_count = total_chunks
+            _update_stage(db, doc, "Discovering topics & generating quizzes...", 88)
 
-        doc.chunk_count = total_chunks
-        _update_stage(db, doc, "Discovering topics & generating quizzes...", 88)
+            # 5 & 6. Fit TF-IDF, run adaptive K-Means++ clustering, and generate book-grounded quizzes
+            sync_course_topics_and_quizzes(db, doc.course_id)
 
-        # 5 & 6. Fit TF-IDF, run adaptive K-Means++ clustering, and generate book-grounded quizzes
-        sync_course_topics_and_quizzes(db, doc.course_id)
-
-        doc.processing_status = "completed"
-        doc.processing_stage = "Ready"
-        doc.progress_pct = 100
-        doc.completed_at = datetime.now(timezone.utc)
-        db.commit()
-        logger.info(f"Document {doc.id} ({doc.original_filename}) processed: {doc.total_pages} pages, {doc.chunk_count} chunks.")
-
-    except Exception as e:
-        logger.error(f"Error processing document {document_id}: {e}")
-        db.rollback()
-        doc = db.query(Document).filter(Document.id == document_id).first()
-        if doc:
-            doc.processing_status = "failed"
-            doc.processing_stage = "Failed"
-            doc.error_message = f"Processing error: {str(e)}"
+            doc.processing_status = "completed"
+            doc.processing_stage = "Ready"
+            doc.progress_pct = 100
+            doc.completed_at = datetime.now(timezone.utc)
             db.commit()
-    finally:
-        db.close()
+            logger.info(f"Document {doc.id} ({doc.original_filename}) processed: {doc.total_pages} pages, {doc.chunk_count} chunks.")
+
+        except Exception as e:
+            logger.error(f"Error processing document {document_id}: {e}")
+            db.rollback()
+            doc = db.query(Document).filter(Document.id == document_id).first()
+            if doc:
+                doc.processing_status = "failed"
+                doc.processing_stage = "Failed"
+                doc.error_message = f"Processing error: {str(e)}"
+                db.commit()
+        finally:
+            db.close()
 
 
 @router.post("/courses/{course_id}/documents", response_model=DocumentOut, status_code=status.HTTP_202_ACCEPTED)
@@ -279,13 +287,22 @@ async def upload_document(
         Document.content_checksum == checksum
     ).first()
     if existing:
-        if os.path.exists(safe_storage_id):
-            os.remove(safe_storage_id)
-        raise StudyPalException(
-            status_code=status.HTTP_409_CONFLICT,
-            code="DUPLICATE_DOCUMENT",
-            message=f"This document has already been uploaded to this course ('{existing.original_filename}').",
-        )
+        if existing.processing_status == "failed":
+            if os.path.exists(existing.storage_identifier):
+                try:
+                    os.remove(existing.storage_identifier)
+                except Exception:
+                    pass
+            db.delete(existing)
+            db.commit()
+        else:
+            if os.path.exists(safe_storage_id):
+                os.remove(safe_storage_id)
+            raise StudyPalException(
+                status_code=status.HTTP_409_CONFLICT,
+                code="DUPLICATE_DOCUMENT",
+                message=f"This document has already been uploaded to this course ('{existing.original_filename}').",
+            )
 
     document = Document(
         course_id=course.id,
@@ -303,7 +320,6 @@ async def upload_document(
     db.refresh(document)
 
     if os.getenv("VERCEL") or os.getenv("VERCEL_ENV"):
-        # Vercel serverless freezes background tasks after returning HTTP response, so process before returning.
         await run_in_threadpool(process_document_pipeline, document.id)
         db.refresh(document)
     else:
@@ -325,23 +341,20 @@ def list_documents(
 @router.get("/documents/{document_id}", response_model=DocumentOut)
 def get_document(
     document_id: str,
-    current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
-    """Retrieve document details with ownership protection."""
-    doc = _get_owned_document(document_id, current_user, db)
+    """Retrieve document details."""
+    doc = _get_document_or_404(document_id, db)
     return _to_document_out(doc)
 
 
 @router.get("/documents/{document_id}/status", response_model=DocumentStatusOut)
 def get_document_status(
     document_id: str,
-    current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
     """Check processing status and live progress of an uploaded document."""
-    doc = _get_owned_document(document_id, current_user, db)
-    return doc
+    return _get_document_or_404(document_id, db)
 
 
 @router.get("/documents/{document_id}/chunks", response_model=DocumentChunksPageOut)
@@ -350,17 +363,15 @@ def get_document_chunks(
     page: Optional[int] = Query(default=None, ge=1),
     offset: int = Query(default=0, ge=0),
     limit: int = Query(default=25, ge=1, le=100),
-    current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
     """Read extracted book passages paginated or filtered around a specific page number."""
-    doc = _get_owned_document(document_id, current_user, db)
+    doc = _get_document_or_404(document_id, db)
 
     base_q = db.query(DocumentChunk).filter(DocumentChunk.document_id == doc.id)
     total_chunks = base_q.count()
 
     if page is not None:
-        # Return chunks from [page - 1 .. page + 2] for smooth reading context
         chunks = (
             base_q.filter(DocumentChunk.page_number >= max(1, page - 1), DocumentChunk.page_number <= page + 2)
             .order_by(DocumentChunk.chunk_index.asc())
@@ -380,18 +391,29 @@ def get_document_chunks(
         offset=offset,
         limit=limit,
         toc=_parse_toc(doc.toc_json),
-        chunks=[DocumentChunkOut.model_validate(c) for c in chunks],
+        chunks=[
+            DocumentChunkOut(
+                id=c.id,
+                document_id=c.document_id,
+                document_title=doc.original_filename,
+                chunk_index=c.chunk_index,
+                text_content=c.text_content,
+                page_number=c.page_number,
+                word_count=c.word_count,
+                topic_id=c.topic_id,
+            )
+            for c in chunks
+        ],
     )
 
 
 @router.get("/documents/{document_id}/file")
 def download_document_file(
     document_id: str,
-    current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
-    """Serve the original uploaded PDF or TXT file securely after ownership verification."""
-    doc = _get_owned_document(document_id, current_user, db)
+    """Serve the original uploaded PDF or TXT file inline."""
+    doc = _get_document_or_404(document_id, db)
     storage_path = Path(doc.storage_identifier)
     if not storage_path.exists():
         raise EntityNotFoundException("DocumentFile", document_id)
@@ -407,23 +429,23 @@ def download_document_file(
 @router.delete("/documents/{document_id}", status_code=status.HTTP_204_NO_CONTENT)
 def delete_document(
     document_id: str,
-    current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
     """Delete document, stored file, and associated chunks, then refresh course index."""
-    doc = _get_owned_document(document_id, current_user, db)
+    doc = _get_document_or_404(document_id, db)
     course_id = doc.course_id
 
-    if os.path.exists(doc.storage_identifier):
-        try:
-            os.remove(doc.storage_identifier)
-        except Exception as e:
-            logger.warning(f"Failed to delete file {doc.storage_identifier}: {e}")
+    with get_course_lock(course_id):
+        if os.path.exists(doc.storage_identifier):
+            try:
+                os.remove(doc.storage_identifier)
+            except Exception as e:
+                logger.warning(f"Failed to delete file {doc.storage_identifier}: {e}")
 
-    db.delete(doc)
-    db.commit()
-    retrieval_engine.invalidate_course(course_id)
-    sync_course_topics_and_quizzes(db, course_id)
+        db.delete(doc)
+        db.commit()
+        retrieval_engine.invalidate_course(course_id)
+        sync_course_topics_and_quizzes(db, course_id)
     return None
 
 
@@ -431,19 +453,19 @@ def delete_document(
 async def reprocess_document(
     document_id: str,
     background_tasks: BackgroundTasks,
-    current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
     """Trigger complete re-extraction, re-chunking, and re-indexing of a document."""
-    doc = _get_owned_document(document_id, current_user, db)
+    doc = _get_document_or_404(document_id, db)
 
-    db.query(DocumentChunk).filter(DocumentChunk.document_id == doc.id).delete()
-    doc.processing_status = "pending"
-    doc.processing_stage = "Queued for reprocessing..."
-    doc.progress_pct = 0
-    doc.error_message = None
-    doc.chunk_count = 0
-    db.commit()
+    with get_course_lock(doc.course_id):
+        db.query(DocumentChunk).filter(DocumentChunk.document_id == doc.id).delete()
+        doc.processing_status = "pending"
+        doc.processing_stage = "Queued for reprocessing..."
+        doc.progress_pct = 0
+        doc.error_message = None
+        doc.chunk_count = 0
+        db.commit()
 
     retrieval_engine.invalidate_course(doc.course_id)
     if os.getenv("VERCEL") or os.getenv("VERCEL_ENV"):

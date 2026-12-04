@@ -1,12 +1,12 @@
 """Recommendations API router: ranked personalised revision plans linked directly to course notes."""
 
-from typing import Dict, Any, List
+from typing import Dict, Any, List, Optional
 from fastapi import APIRouter, Depends
 from sqlalchemy.orm import Session
 from app.db.session import get_db
 from app.db.models import Course, Topic, LearnerTopicState, DocumentChunk, Document, QuizAttempt, User
 from app.schemas import RecommendationResponse, RecommendationItem, SearchResultItem
-from app.dependencies import get_user_course, get_current_user
+from app.dependencies import get_user_course, get_explicit_authenticated_user
 from app.ml.recommender.engine import recommendation_engine
 from app.ml.learner.weakness_predictor import WeaknessPredictor, extract_attempt_features
 from app.config import settings
@@ -17,7 +17,7 @@ router = APIRouter(tags=["Recommendations"])
 @router.get("/courses/{course_id}/recommendations", response_model=RecommendationResponse)
 def get_study_recommendations(
     course: Course = Depends(get_user_course),
-    current_user: User = Depends(get_current_user),
+    explicit_user: Optional[User] = Depends(get_explicit_authenticated_user),
     db: Session = Depends(get_db),
 ):
     """
@@ -34,10 +34,13 @@ def get_study_recommendations(
             recommendations=[],
         )
 
-    states = db.query(LearnerTopicState).filter(
-        LearnerTopicState.course_id == course.id,
-        LearnerTopicState.user_id == current_user.id,
-    ).all()
+    state_q = db.query(LearnerTopicState).filter(LearnerTopicState.course_id == course.id)
+    attempt_q = db.query(QuizAttempt).filter(QuizAttempt.course_id == course.id)
+    if explicit_user is not None:
+        state_q = state_q.filter(LearnerTopicState.user_id == explicit_user.id)
+        attempt_q = attempt_q.filter(QuizAttempt.user_id == explicit_user.id)
+
+    states = state_q.order_by(LearnerTopicState.updated_at.asc()).all()
     state_map = {
         s.topic_id: {
             "mastery_probability": s.mastery_probability,
@@ -49,10 +52,7 @@ def get_study_recommendations(
         for s in states
     }
 
-    all_attempts = db.query(QuizAttempt).filter(
-        QuizAttempt.course_id == course.id,
-        QuizAttempt.user_id == current_user.id,
-    ).order_by(QuizAttempt.attempted_at.asc()).all()
+    all_attempts = attempt_q.order_by(QuizAttempt.attempted_at.asc()).all()
 
     is_cold_start = (len(all_attempts) == 0)
 

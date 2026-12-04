@@ -33,13 +33,6 @@ export const CourseProvider: React.FC<{ children: React.ReactNode }> = ({ childr
   }, []);
 
   const refreshCourses = useCallback(async (preferredId?: string) => {
-    const token = localStorage.getItem('studypal_token');
-    if (!token) {
-      setCourses([]);
-      setLoadingCourses(false);
-      return;
-    }
-
     try {
       setLoadingCourses(true);
       const res = await api.get<Course[]>('/courses');
@@ -54,7 +47,8 @@ export const CourseProvider: React.FC<{ children: React.ReactNode }> = ({ childr
 
       const candidateId = preferredId || localStorage.getItem(STORAGE_KEY);
       const match = candidateId ? list.find((c) => c.id === candidateId) : undefined;
-      const chosen = match ? match.id : list[0].id;
+      const populated = list.find((c) => (c.document_count || 0) > 0 || (c.topic_count || 0) > 0);
+      const chosen = match ? match.id : (populated ? populated.id : list[0].id);
       setActiveCourseIdState(chosen);
       localStorage.setItem(STORAGE_KEY, chosen);
     } catch (e) {

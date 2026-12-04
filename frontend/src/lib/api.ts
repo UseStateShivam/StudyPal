@@ -2,31 +2,17 @@ import axios from 'axios';
 
 const API_BASE_URL = import.meta.env.VITE_API_URL || '/api/v1';
 
+// Clear any legacy auth keys so stale sessions never interfere with the open MVP workspace
+try {
+  localStorage.removeItem('studypal_token');
+  localStorage.removeItem('studypal_user');
+} catch {
+  // Ignore storage access errors in restricted contexts
+}
+
 export const api = axios.create({
   baseURL: API_BASE_URL,
 });
-
-api.interceptors.request.use((config) => {
-  const token = localStorage.getItem('studypal_token');
-  if (token && config.headers) {
-    config.headers.Authorization = `Bearer ${token}`;
-  }
-  return config;
-});
-
-api.interceptors.response.use(
-  (response) => response,
-  (error) => {
-    if (error.response?.status === 401) {
-      localStorage.removeItem('studypal_token');
-      localStorage.removeItem('studypal_user');
-      if (window.location.pathname !== '/login') {
-        window.location.href = '/login';
-      }
-    }
-    return Promise.reject(error);
-  }
-);
 
 export function getApiErrorMessage(err: unknown, fallback: string): string {
   const anyErr = err as {
@@ -51,9 +37,7 @@ export function getApiErrorMessage(err: unknown, fallback: string): string {
   return anyErr?.message || fallback;
 }
 
-export async function openDocumentFile(documentId: string): Promise<void> {
-  const res = await api.get(`/documents/${documentId}/file`, { responseType: 'blob' });
-  const blobUrl = URL.createObjectURL(res.data);
-  window.open(blobUrl, '_blank', 'noopener,noreferrer');
-  setTimeout(() => URL.revokeObjectURL(blobUrl), 60000);
+export function openDocumentFile(documentId: string): void {
+  const cleanBase = API_BASE_URL.replace(/\/+$/, '');
+  window.open(`${cleanBase}/documents/${documentId}/file`, '_blank', 'noopener,noreferrer');
 }

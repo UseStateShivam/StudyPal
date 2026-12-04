@@ -111,6 +111,8 @@ class DocumentChunkOut(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 
     id: str
+    document_id: Optional[str] = None
+    document_title: Optional[str] = None
     chunk_index: int
     text_content: str
     page_number: Optional[int] = None
@@ -154,9 +156,32 @@ class TopicOut(BaseModel):
     created_at: datetime
 
 
+class TopicKeyPoint(BaseModel):
+    text: str
+    document_id: str
+    document_title: str
+    page_number: Optional[int] = None
+
+
+class TopicDocumentContribution(BaseModel):
+    document_id: str
+    document_title: str
+    chunk_count: int
+    page_start: Optional[int] = None
+    page_end: Optional[int] = None
+
+
 class TopicRelatedContentOut(BaseModel):
     topic_id: str
     label: str
+    summary: Optional[str] = None
+    keywords: List[str] = Field(default_factory=list)
+    total_chunks: int = 0
+    page_start: Optional[int] = None
+    page_end: Optional[int] = None
+    question_count: int = 0
+    key_points: List[TopicKeyPoint] = Field(default_factory=list)
+    document_breakdown: List[TopicDocumentContribution] = Field(default_factory=list)
     representative_chunks: List[DocumentChunkOut]
     contributing_documents: List[str]
 

@@ -1,22 +1,25 @@
-"""Topics API router: list topics, get topic details, update labels, inspect related content, and recluster."""
+"""Topics API router: list topics, get rich topic details, update labels, inspect structured content, and recluster."""
 
-from typing import List
+from typing import List, Dict, Any
 from fastapi import APIRouter, Depends
 from sqlalchemy import func
 from sqlalchemy.orm import Session
 from app.db.session import get_db
-from app.db.models import Topic, DocumentChunk, Document, Course, User, QuizQuestion
+from app.db.models import Topic, DocumentChunk, Document, Course, QuizQuestion
 from app.schemas import (
     TopicOut,
     TopicUpdate,
     TopicRelatedContentOut,
+    TopicKeyPoint,
+    TopicDocumentContribution,
     DocumentChunkOut,
     ReclusterRequest,
     ReclusterResult,
 )
-from app.dependencies import get_current_user, get_user_course
-from app.core.exceptions import EntityNotFoundException, ForbiddenCourseAccessException
+from app.dependencies import get_user_course
+from app.core.exceptions import EntityNotFoundException
 from app.services.course_indexing import sync_course_topics_and_quizzes
+from app.ml.content.clustering import extract_topic_summary, extract_topic_key_points
 
 router = APIRouter(tags=["Topics"])
 
@@ -39,6 +42,21 @@ def _enrich_topic_out(topic: Topic, db: Session) -> TopicOut:
         QuizQuestion.is_active == True,
     ).count()
 
+    summary = topic.summary
+    if not summary and chunk_count > 0:
+        sample_chunks = (
+            db.query(DocumentChunk)
+            .filter(DocumentChunk.topic_id == topic.id)
+            .order_by(DocumentChunk.page_number.asc(), DocumentChunk.chunk_index.asc())
+            .limit(6)
+            .all()
+        )
+        kw_list = [k.strip() for k in (topic.keywords or "").split(",") if k.strip()]
+        summary = extract_topic_summary(
+            [{"text_content": c.text_content} for c in sample_chunks],
+            keywords=kw_list,
+        )
+
     return TopicOut(
         id=topic.id,
         course_id=topic.course_id,
@@ -46,7 +64,7 @@ def _enrich_topic_out(topic: Topic, db: Session) -> TopicOut:
         label=topic.label,
         is_custom_label=topic.is_custom_label,
         keywords=topic.keywords,
-        summary=topic.summary,
+        summary=summary,
         chunk_count=chunk_count,
         page_start=page_start,
         page_end=page_end,
@@ -91,16 +109,12 @@ def recluster_course_topics(
 @router.get("/topics/{topic_id}", response_model=TopicOut)
 def get_topic(
     topic_id: str,
-    current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
     """Get topic details."""
     topic = db.query(Topic).filter(Topic.id == topic_id).first()
     if not topic:
         raise EntityNotFoundException("Topic", topic_id)
-    course = db.query(Course).filter(Course.id == topic.course_id, Course.owner_id == current_user.id).first()
-    if not course:
-        raise ForbiddenCourseAccessException(topic.course_id)
     return _enrich_topic_out(topic, db)
 
 
@@ -108,16 +122,12 @@ def get_topic(
 def update_topic_label(
     topic_id: str,
     topic_in: TopicUpdate,
-    current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
     """Allow student to customize a topic label without altering cluster assignments."""
     topic = db.query(Topic).filter(Topic.id == topic_id).first()
     if not topic:
         raise EntityNotFoundException("Topic", topic_id)
-    course = db.query(Course).filter(Course.id == topic.course_id, Course.owner_id == current_user.id).first()
-    if not course:
-        raise ForbiddenCourseAccessException(topic.course_id)
 
     topic.label = topic_in.label
     topic.is_custom_label = True
@@ -129,37 +139,89 @@ def update_topic_label(
 @router.get("/topics/{topic_id}/related-content", response_model=TopicRelatedContentOut)
 def get_topic_related_content(
     topic_id: str,
-    current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
-    """Retrieve representative chunks evenly distributed across book pages and source documents for this topic."""
+    """Retrieve structured definition, key takeaways, per-document breakdown, and passages for this topic."""
     topic = db.query(Topic).filter(Topic.id == topic_id).first()
     if not topic:
         raise EntityNotFoundException("Topic", topic_id)
-    course = db.query(Course).filter(Course.id == topic.course_id, Course.owner_id == current_user.id).first()
-    if not course:
-        raise ForbiddenCourseAccessException(topic.course_id)
 
     all_chunks = (
         db.query(DocumentChunk)
         .filter(DocumentChunk.topic_id == topic.id)
-        .order_by(DocumentChunk.page_number.asc(), DocumentChunk.chunk_index.asc())
+        .order_by(DocumentChunk.document_id.asc(), DocumentChunk.page_number.asc(), DocumentChunk.chunk_index.asc())
         .all()
     )
 
-    if len(all_chunks) > 10:
-        step = max(1, len(all_chunks) // 10)
-        sampled = all_chunks[::step][:10]
+    doc_ids = list({c.document_id for c in all_chunks})
+    docs = db.query(Document).filter(Document.id.in_(doc_ids)).all() if doc_ids else []
+    doc_map = {d.id: d.original_filename for d in docs}
+    doc_names = [doc_map[d_id] for d_id in doc_ids if d_id in doc_map]
+
+    # Build per-document breakdown
+    doc_stats: Dict[str, Dict[str, Any]] = {}
+    for c in all_chunks:
+        entry = doc_stats.setdefault(
+            c.document_id,
+            {
+                "document_id": c.document_id,
+                "document_title": doc_map.get(c.document_id, "Course Document"),
+                "chunk_count": 0,
+                "pages": [],
+            },
+        )
+        entry["chunk_count"] += 1
+        if c.page_number is not None:
+            entry["pages"].append(c.page_number)
+
+    document_breakdown = [
+        TopicDocumentContribution(
+            document_id=info["document_id"],
+            document_title=info["document_title"],
+            chunk_count=info["chunk_count"],
+            page_start=min(info["pages"]) if info["pages"] else None,
+            page_end=max(info["pages"]) if info["pages"] else None,
+        )
+        for info in doc_stats.values()
+    ]
+
+    # Sample up to 30 chunks across pages & documents so small/medium uploads show ALL content
+    if len(all_chunks) > 30:
+        step = max(1, len(all_chunks) // 30)
+        sampled = all_chunks[::step][:30]
     else:
         sampled = all_chunks
 
-    doc_ids = list({c.document_id for c in all_chunks})
-    docs = db.query(Document).filter(Document.id.in_(doc_ids)).all() if doc_ids else []
-    doc_names = [d.original_filename for d in docs]
+    kw_list = [k.strip() for k in (topic.keywords or "").split(",") if k.strip()]
+    chunk_payload_for_extract = [
+        {
+            "text_content": c.text_content,
+            "document_id": c.document_id,
+            "document_title": doc_map.get(c.document_id, "Course Document"),
+            "page_number": c.page_number,
+        }
+        for c in all_chunks[:40]
+    ]
+    summary = topic.summary or extract_topic_summary(chunk_payload_for_extract, keywords=kw_list)
+    raw_points = extract_topic_key_points(
+        chunk_payload_for_extract,
+        keywords=kw_list,
+        max_points=5,
+        exclude_summary=summary,
+    )
+    key_points = [TopicKeyPoint(**kp) for kp in raw_points]
+
+    pages_all = [c.page_number for c in all_chunks if c.page_number is not None]
+    question_count = db.query(QuizQuestion).filter(
+        QuizQuestion.topic_id == topic.id,
+        QuizQuestion.is_active == True,
+    ).count()
 
     chunk_outs = [
         DocumentChunkOut(
             id=c.id,
+            document_id=c.document_id,
+            document_title=doc_map.get(c.document_id, "Course Document"),
             chunk_index=c.chunk_index,
             text_content=c.text_content,
             page_number=c.page_number,
@@ -172,6 +234,14 @@ def get_topic_related_content(
     return TopicRelatedContentOut(
         topic_id=topic.id,
         label=topic.label,
+        summary=summary,
+        keywords=kw_list,
+        total_chunks=len(all_chunks),
+        page_start=min(pages_all) if pages_all else None,
+        page_end=max(pages_all) if pages_all else None,
+        question_count=question_count,
+        key_points=key_points,
+        document_breakdown=document_breakdown,
         representative_chunks=chunk_outs,
         contributing_documents=doc_names,
     )

@@ -225,6 +225,7 @@ def seed_demo_data():
                     cluster_index=top_item["cluster_index"],
                     label=top_item["label"],
                     keywords=top_item["keywords"],
+                    summary=top_item.get("summary"),
                     chunk_count=len(top_item["chunk_indices"]),
                 )
                 db.add(new_t)

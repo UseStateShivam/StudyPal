@@ -27,12 +27,21 @@ def get_embedding_model():
     if _sentence_transformer_model is None:
         try:
             from sentence_transformers import SentenceTransformer
+            cache_dir = str(settings.get_model_cache_path())
             logger.info(f"Loading SentenceTransformer model: {settings.EMBEDDING_MODEL_NAME}")
-            _sentence_transformer_model = SentenceTransformer(
-                settings.EMBEDDING_MODEL_NAME,
-                device=settings.EMBEDDING_DEVICE,
-                cache_folder=str(settings.get_model_cache_path())
-            )
+            try:
+                _sentence_transformer_model = SentenceTransformer(
+                    settings.EMBEDDING_MODEL_NAME,
+                    device=settings.EMBEDDING_DEVICE,
+                    cache_folder=cache_dir,
+                    local_files_only=True,
+                )
+            except Exception:
+                _sentence_transformer_model = SentenceTransformer(
+                    settings.EMBEDDING_MODEL_NAME,
+                    device=settings.EMBEDDING_DEVICE,
+                    cache_folder=cache_dir,
+                )
         except Exception as e:
             logger.warning(f"Could not load SentenceTransformer model ({e}). Dense retrieval fallback will be used.")
             _sentence_transformer_model = None

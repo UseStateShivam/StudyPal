@@ -3,7 +3,7 @@
 import json
 import random
 from datetime import datetime, timezone
-from typing import List, Dict
+from typing import List, Dict, Optional
 from fastapi import APIRouter, Depends, status
 from sqlalchemy.orm import Session
 from app.db.session import get_db
@@ -28,7 +28,7 @@ from app.schemas import (
     QuizSessionCompleteResult,
     QuizHistoryItem,
 )
-from app.dependencies import get_current_user, get_user_course
+from app.dependencies import get_current_user, get_user_course, get_explicit_authenticated_user
 from app.core.exceptions import EntityNotFoundException, StudyPalException
 from app.ml.learner.bkt import bkt_engine
 from app.services.course_indexing import generate_questions_for_course, sync_course_topics_and_quizzes
@@ -175,17 +175,14 @@ def start_quiz_session(
 @router.get("/courses/{course_id}/quiz-history", response_model=List[QuizHistoryItem])
 def get_quiz_history(
     course: Course = Depends(get_user_course),
-    current_user: User = Depends(get_current_user),
+    explicit_user: Optional[User] = Depends(get_explicit_authenticated_user),
     db: Session = Depends(get_db),
 ):
-    """Retrieve completed and active quiz sessions for the current user in this course."""
-    sessions = (
-        db.query(QuizSession)
-        .filter(QuizSession.course_id == course.id, QuizSession.user_id == current_user.id)
-        .order_by(QuizSession.started_at.desc())
-        .limit(25)
-        .all()
-    )
+    """Retrieve completed and active quiz sessions in this course."""
+    query = db.query(QuizSession).filter(QuizSession.course_id == course.id)
+    if explicit_user is not None:
+        query = query.filter(QuizSession.user_id == explicit_user.id)
+    sessions = query.order_by(QuizSession.started_at.desc()).limit(25).all()
     topics = db.query(Topic).filter(Topic.course_id == course.id).all()
     topic_map = {t.id: t.label for t in topics}
 
@@ -211,14 +208,10 @@ def get_quiz_history(
 @router.get("/quiz-sessions/{session_id}", response_model=QuizSessionOut)
 def get_quiz_session(
     session_id: str,
-    current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
-    """Retrieve questions for an owned quiz session without exposing answers."""
-    session = db.query(QuizSession).filter(
-        QuizSession.id == session_id,
-        QuizSession.user_id == current_user.id,
-    ).first()
+    """Retrieve questions for a quiz session without exposing answers."""
+    session = db.query(QuizSession).filter(QuizSession.id == session_id).first()
     if not session:
         raise EntityNotFoundException("QuizSession", session_id)
 
@@ -247,17 +240,13 @@ def get_quiz_session(
 def submit_quiz_answer(
     session_id: str,
     answer_in: QuizAnswerSubmit,
-    current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
     """
     Submit an answer for a question within an active quiz session.
     Server evaluates correctness, records immutable attempt, and dynamically updates Bayesian Knowledge Tracing.
     """
-    session = db.query(QuizSession).filter(
-        QuizSession.id == session_id,
-        QuizSession.user_id == current_user.id
-    ).first()
+    session = db.query(QuizSession).filter(QuizSession.id == session_id).first()
     if not session:
         raise EntityNotFoundException("QuizSession", session_id)
 
@@ -280,9 +269,10 @@ def submit_quiz_answer(
         )
 
     is_correct = (answer_in.selected_option_index == question.correct_option_index)
+    active_user_id = session.user_id
 
     attempt = QuizAttempt(
-        user_id=current_user.id,
+        user_id=active_user_id,
         course_id=session.course_id,
         session_id=session.id,
         question_id=question.id,
@@ -297,7 +287,7 @@ def submit_quiz_answer(
         session.correct_answers += 1
 
     state = db.query(LearnerTopicState).filter(
-        LearnerTopicState.user_id == current_user.id,
+        LearnerTopicState.user_id == active_user_id,
         LearnerTopicState.course_id == session.course_id,
         LearnerTopicState.topic_id == question.topic_id,
     ).first()
@@ -305,7 +295,7 @@ def submit_quiz_answer(
     now = datetime.now(timezone.utc)
     if not state:
         state = LearnerTopicState(
-            user_id=current_user.id,
+            user_id=active_user_id,
             course_id=session.course_id,
             topic_id=question.topic_id,
             mastery_probability=bkt_engine.p_l0,
@@ -361,14 +351,10 @@ def submit_quiz_answer(
 @router.post("/quiz-sessions/{session_id}/submit", response_model=QuizSessionCompleteResult)
 def complete_quiz_session(
     session_id: str,
-    current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
     """Finalize a quiz session and return score summary and updated mastery levels."""
-    session = db.query(QuizSession).filter(
-        QuizSession.id == session_id,
-        QuizSession.user_id == current_user.id
-    ).first()
+    session = db.query(QuizSession).filter(QuizSession.id == session_id).first()
     if not session:
         raise EntityNotFoundException("QuizSession", session_id)
 
@@ -379,7 +365,7 @@ def complete_quiz_session(
     score_pct = (session.correct_answers / session.total_questions * 100.0) if session.total_questions > 0 else 0.0
 
     states = db.query(LearnerTopicState).filter(
-        LearnerTopicState.user_id == current_user.id,
+        LearnerTopicState.user_id == session.user_id,
         LearnerTopicState.course_id == session.course_id,
     ).all()
     topic_map = {s.topic_id: round(s.mastery_probability, 4) for s in states}

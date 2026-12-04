@@ -1,12 +1,12 @@
 """Courses API endpoints: create, list, read, update, and delete with ownership protection."""
 
-from typing import List
+from typing import List, Optional
 from fastapi import APIRouter, Depends, status
 from sqlalchemy.orm import Session
 from app.db.session import get_db
 from app.db.models import Course, User, Document, Topic, DocumentChunk, QuizQuestion
 from app.schemas import CourseCreate, CourseUpdate, CourseOut
-from app.dependencies import get_current_user, get_user_course
+from app.dependencies import get_current_user, get_user_course, get_explicit_authenticated_user
 from app.ml.content.retrieval import retrieval_engine
 
 router = APIRouter(prefix="/courses", tags=["Courses"])
@@ -54,11 +54,14 @@ def create_course(
 
 @router.get("", response_model=List[CourseOut])
 def list_courses(
-    current_user: User = Depends(get_current_user),
+    explicit_user: Optional[User] = Depends(get_explicit_authenticated_user),
     db: Session = Depends(get_db)
 ):
-    """List all courses belonging to the authenticated student."""
-    courses = db.query(Course).filter(Course.owner_id == current_user.id).order_by(Course.created_at.desc()).all()
+    """List courses (all workspace courses in open MVP mode, or user-scoped when an auth token is supplied)."""
+    query = db.query(Course)
+    if explicit_user is not None:
+        query = query.filter(Course.owner_id == explicit_user.id)
+    courses = query.order_by(Course.created_at.desc()).all()
     return [_build_course_out(c, db) for c in courses]
 
 
