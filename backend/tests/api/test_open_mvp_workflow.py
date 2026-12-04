@@ -270,3 +270,96 @@ def test_presign_from_storage_and_embedding_fallback(monkeypatch, tmp_path):
     assert s_res.json()["retrieval_method_used"] == "tfidf"
     assert s_res.json()["total_results"] >= 1
     assert s_res.json()["results"][0]["similarity_score"] > 0.0
+
+
+def test_split_stage_serverless_indexing_and_resume_recovery(monkeypatch):
+    monkeypatch.setenv("VERCEL", "1")
+    client = TestClient(app)
+
+    h_res = client.get("/api/v1/health/ready")
+    assert h_res.status_code == 200
+    assert h_res.json()["serverless_sync"] is True
+
+    c_res = client.post("/api/v1/courses", json={"name": "Split Stage Serverless Test"})
+    assert c_res.status_code == 201
+    course_id = c_res.json()["id"]
+
+    pdf_bytes = _make_pdf_bytes(
+        "Optimization",
+        [
+            [
+                "Simplex method traverses vertices of a convex polytope to maximize linear objective functions under inequality constraints across polyhedral feasible regions.",
+                "Duality theory pairs every primal linear program with a symmetric dual formulation whose optimal objective bounds coincide tightly at equilibrium convergence.",
+            ],
+            [
+                "Interior point barrier algorithms follow a smooth central path strictly inside the feasible region for reliable polynomial-time numerical convergence.",
+                "Complementary slackness characterizes optimal primal dual variable pairs whenever structural constraint margins remain strictly positive.",
+            ],
+            [
+                "Lagrange multipliers capture marginal sensitivity of constrained extrema with respect to equality constraint perturbations across differentiable manifolds.",
+                "Karush-Kuhn-Tucker conditions generalize first-order optimality criteria to nonlinear programming problems with mixed inequality constraints.",
+            ],
+            [
+                "Gradient descent and quasi-Newton BFGS Hessian updates accelerate smooth unconstrained numerical optimization rapidly in practice.",
+                "Conjugate gradient directions avoid orthogonal zig-zagging on ill-conditioned quadratic surfaces without storing dense Hessian matrices.",
+            ],
+        ],
+    )
+
+    # 1. Stage 1: defer_indexing=true extracts pages & chunks without clustering yet
+    up1 = client.post(
+        f"/api/v1/courses/{course_id}/documents?defer_indexing=true",
+        files={"file": ("opt_book.pdf", io.BytesIO(pdf_bytes), "application/pdf")},
+    )
+    assert up1.status_code == 202
+    doc1 = up1.json()
+    doc1_id = doc1["id"]
+    assert doc1["processing_status"] == "processing"
+    assert doc1["progress_pct"] == 75
+    assert doc1["chunk_count"] >= 2
+    assert len(client.get(f"/api/v1/courses/{course_id}/topics").json()) == 0
+
+    # 2. Stage 2: recluster with generate_quizzes=false discovers topics cleanly
+    rec = client.post(
+        f"/api/v1/courses/{course_id}/topics/recluster",
+        json={"generate_quizzes": False},
+    )
+    assert rec.status_code == 200
+    assert rec.json()["n_clusters"] >= 2
+    assert len(client.get(f"/api/v1/courses/{course_id}/quizzes").json()) == 0
+    doc1_mid = client.get(f"/api/v1/documents/{doc1_id}").json()
+    assert doc1_mid["processing_status"] == "processing"
+    assert doc1_mid["progress_pct"] == 90
+
+    # 3. Stage 3: generate quizzes finalizes docs automatically to 100% Ready
+    qgen = client.post(
+        f"/api/v1/courses/{course_id}/quizzes/generate",
+        json={"questions_per_topic": 4, "replace_extracted": False},
+    )
+    assert qgen.status_code == 200
+    assert qgen.json()["total_active_questions"] >= 4
+    doc1_done = client.get(f"/api/v1/documents/{doc1_id}").json()
+    assert doc1_done["processing_status"] == "completed"
+    assert doc1_done["progress_pct"] == 100
+
+    # 4. Simulate a second paused upload recovered via /complete-indexing
+    pdf2 = _make_pdf_bytes(
+        "Dynamic Programming",
+        [[
+            "Bellman optimality principle decomposes multistage decision problems recursively into overlapping subproblems across discrete states.",
+            "Value iteration updates optimal cost-to-go estimates iteratively until uniform convergence across the state space.",
+            "Policy iteration alternates exact policy evaluation with greedy policy improvement in finite Markov decision processes.",
+        ]],
+    )
+    up2 = client.post(
+        f"/api/v1/courses/{course_id}/documents?defer_indexing=true",
+        files={"file": ("dp_notes.pdf", io.BytesIO(pdf2), "application/pdf")},
+    )
+    assert up2.status_code == 202
+    doc2_id = up2.json()["id"]
+    assert up2.json()["processing_status"] == "processing"
+
+    resumed = client.post(f"/api/v1/documents/{doc2_id}/complete-indexing")
+    assert resumed.status_code == 200
+    assert resumed.json()["processing_status"] == "completed"
+    assert resumed.json()["progress_pct"] == 100

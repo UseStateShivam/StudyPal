@@ -3,9 +3,9 @@
 import json
 import threading
 from typing import Dict, Any, Optional, List, Set
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, defer
 from app.db.models import Document, DocumentChunk, Topic, QuizQuestion, QuizAttempt
-from app.ml.content.retrieval import retrieval_engine
+from app.ml.content.retrieval import retrieval_engine, get_embedding_model
 from app.ml.content.clustering import topic_clusterer
 from app.ml.content.quiz_generator import book_quiz_generator
 from app.logging_config import logger
@@ -57,6 +57,7 @@ def generate_questions_for_course(
 
         chunks = (
             db.query(DocumentChunk)
+            .options(defer(DocumentChunk.embedding_vector))
             .filter(DocumentChunk.course_id == course_id)
             .order_by(DocumentChunk.document_id.asc(), DocumentChunk.chunk_index.asc())
             .all()
@@ -145,15 +146,19 @@ def sync_course_topics_and_quizzes(
     course_id: str,
     n_clusters: Optional[int] = None,
     replace_extracted_quizzes: bool = False,
+    skip_quizzes: bool = False,
 ) -> Dict[str, Any]:
     """
     Rebuild TF-IDF index, discover course topics via K-Means++, prune orphaned clusters,
     and ensure each topic has book-grounded quiz questions available.
     """
     with get_course_lock(course_id):
+        use_dense = get_embedding_model() is not None
+        chunk_query = db.query(DocumentChunk).filter(DocumentChunk.course_id == course_id)
+        if not use_dense:
+            chunk_query = chunk_query.options(defer(DocumentChunk.embedding_vector))
         all_course_chunks: List[DocumentChunk] = (
-            db.query(DocumentChunk)
-            .filter(DocumentChunk.course_id == course_id)
+            chunk_query
             .order_by(DocumentChunk.document_id.asc(), DocumentChunk.chunk_index.asc())
             .all()
         )
@@ -188,7 +193,7 @@ def sync_course_topics_and_quizzes(
                 "document_id": c.document_id,
                 "page_number": c.page_number,
                 "text_content": c.text_content,
-                "embedding_vector": c.embedding_vector,
+                "embedding_vector": c.embedding_vector if use_dense else None,
             }
             for c in all_course_chunks
         ]
@@ -229,8 +234,13 @@ def sync_course_topics_and_quizzes(
                 db.flush()
                 target_topic_id = new_topic.id
 
-            for chunk_idx in top_data["chunk_indices"]:
-                all_course_chunks[chunk_idx].topic_id = target_topic_id
+            topic_chunk_ids = [all_course_chunks[chunk_idx].id for chunk_idx in top_data["chunk_indices"]]
+            for b_start in range(0, len(topic_chunk_ids), 500):
+                id_batch = topic_chunk_ids[b_start:b_start + 500]
+                db.query(DocumentChunk).filter(DocumentChunk.id.in_(id_batch)).update(
+                    {"topic_id": target_topic_id},
+                    synchronize_session=False,
+                )
 
         # Flush chunk->topic reassignments before deleting stale topics so ORM cascade never nullifies reassigned chunks
         db.flush()
@@ -249,6 +259,19 @@ def sync_course_topics_and_quizzes(
 
         db.commit()
         logger.info(f"Synchronized {len(discovered_topics)} topics for course {course_id} (silhouette={cluster_res.get('silhouette_score', 0.0):.3f}).")
+
+        if skip_quizzes:
+            processing_docs = db.query(Document).filter(
+                Document.course_id == course_id,
+                Document.processing_status == "processing",
+                Document.chunk_count > 0,
+            ).all()
+            for pd in processing_docs:
+                pd.processing_stage = "Topics discovered. Generating quizzes..."
+                pd.progress_pct = max(pd.progress_pct or 0, 90)
+            if processing_docs:
+                db.commit()
+            return cluster_res
 
         if replace_extracted_quizzes:
             generate_questions_for_course(db, course_id, questions_per_topic=6, replace_extracted=True)

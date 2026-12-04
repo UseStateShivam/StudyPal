@@ -12,7 +12,15 @@ from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import FileResponse, Response, RedirectResponse
 from sqlalchemy.orm import Session
 from app.db.session import get_db, SessionLocal
-from app.db.models import Document, DocumentBlob, DocumentChunk, Course
+from app.db.models import (
+    Document,
+    DocumentBlob,
+    DocumentChunk,
+    Course,
+    Topic,
+    generate_uuid,
+    utc_now,
+)
 from app.schemas import (
     DocumentOut,
     DocumentStatusOut,
@@ -37,8 +45,12 @@ from app.ml.ingestion.chunker import (
     chunk_document,
     compute_sha256,
 )
-from app.ml.content.retrieval import retrieval_engine
-from app.services.course_indexing import sync_course_topics_and_quizzes, get_course_lock
+from app.ml.content.retrieval import retrieval_engine, get_embedding_model
+from app.services.course_indexing import (
+    sync_course_topics_and_quizzes,
+    generate_questions_for_course,
+    get_course_lock,
+)
 from app.services import supabase_storage
 
 router = APIRouter(tags=["Documents"])
@@ -86,17 +98,27 @@ def _update_stage(db: Session, doc: Document, stage: str, progress_pct: int) -> 
     db.commit()
 
 
-def process_document_pipeline(document_id: str):
+def process_document_pipeline(
+    document_id: str,
+    defer_indexing: bool = False,
+    prefetched_path: Optional[Path] = None,
+):
     """
-    Background worker function for whole-book extraction, chunking, batched embedding generation,
+    Worker function for whole-book extraction, chunking, optional embedding generation,
     topic clustering, and automatic book-grounded quiz generation.
-    Serialized per course so multi-PDF uploads never collide on SQLite or topic clustering.
+    When defer_indexing=True, stops after saving chunks so serverless stages can cluster and
+    generate quizzes in separate fast requests without hitting execution timeouts.
     """
     db_lookup: Session = SessionLocal()
     try:
         doc_info = db_lookup.query(Document.course_id).filter(Document.id == document_id).first()
         if not doc_info:
             logger.error(f"Worker cannot find document {document_id}")
+            if prefetched_path and prefetched_path.exists():
+                try:
+                    prefetched_path.unlink()
+                except Exception:
+                    pass
             return
         course_id = doc_info[0]
     finally:
@@ -104,7 +126,7 @@ def process_document_pipeline(document_id: str):
 
     with get_course_lock(course_id):
         db: Session = SessionLocal()
-        temp_storage_to_cleanup: Optional[Path] = None
+        temp_storage_to_cleanup: Optional[Path] = prefetched_path
         try:
             doc = db.query(Document).filter(Document.id == document_id).first()
             if not doc:
@@ -117,32 +139,42 @@ def process_document_pipeline(document_id: str):
             doc.error_message = None
             db.commit()
 
-            sb_ref = supabase_storage.parse_storage_ref(doc.storage_identifier)
-            if sb_ref:
-                bucket, obj_key = sb_ref
-                tmp_path = settings.get_upload_path() / f"tmp_{doc.id}.{doc.file_type}"
-                _update_stage(db, doc, "Fetching PDF from Supabase Storage...", 8)
-                supabase_storage.download_object_to_path(obj_key, tmp_path, bucket=bucket)
-                storage_path = tmp_path
-                temp_storage_to_cleanup = tmp_path
+            if prefetched_path is not None and prefetched_path.exists():
+                storage_path = prefetched_path
             else:
-                storage_path = Path(doc.storage_identifier)
-                if not storage_path.exists():
-                    blob = db.query(DocumentBlob).filter(DocumentBlob.document_id == doc.id).first()
-                    if blob and blob.content_bytes:
-                        storage_path.parent.mkdir(parents=True, exist_ok=True)
-                        storage_path.write_bytes(blob.content_bytes)
-                    else:
-                        doc.processing_status = "failed"
-                        doc.processing_stage = "Failed"
-                        doc.error_message = "Uploaded file was missing from local storage."
-                        db.commit()
-                        return
+                sb_ref = supabase_storage.parse_storage_ref(doc.storage_identifier)
+                if sb_ref:
+                    bucket, obj_key = sb_ref
+                    tmp_path = settings.get_upload_path() / f"tmp_{doc.id}.{doc.file_type}"
+                    _update_stage(db, doc, "Fetching PDF from Supabase Storage...", 8)
+                    supabase_storage.download_object_to_path(obj_key, tmp_path, bucket=bucket)
+                    storage_path = tmp_path
+                    temp_storage_to_cleanup = tmp_path
+                else:
+                    storage_path = Path(doc.storage_identifier)
+                    if not storage_path.exists():
+                        blob = db.query(DocumentBlob).filter(DocumentBlob.document_id == doc.id).first()
+                        if blob and blob.content_bytes:
+                            storage_path.parent.mkdir(parents=True, exist_ok=True)
+                            storage_path.write_bytes(blob.content_bytes)
+                        else:
+                            doc.processing_status = "failed"
+                            doc.processing_stage = "Failed"
+                            doc.error_message = "Uploaded file was missing from local storage."
+                            db.commit()
+                            return
 
-            # 1. Extraction (with page-level progress updates for large books)
+            # Throttle remote Postgres progress commits so large books never pay 50+ RTT commits
+            is_remote_or_serverless = bool(os.getenv("VERCEL") or os.getenv("VERCEL_ENV")) or not settings.get_database_url().startswith("sqlite")
+            min_pct_step = 20 if is_remote_or_serverless else 8
+            last_committed_pct = [doc.progress_pct or 5]
+
+            # 1. Extraction (with throttled progress updates for large books)
             def on_extract_progress(done_pages: int, total_pages: int):
                 pct = 5 + int((done_pages / max(1, total_pages)) * 20)
-                _update_stage(db, doc, f"Extracting text (page {done_pages}/{total_pages})", pct)
+                if pct - last_committed_pct[0] >= min_pct_step or done_pages == total_pages:
+                    last_committed_pct[0] = pct
+                    _update_stage(db, doc, f"Extracting text (page {done_pages}/{total_pages})", pct)
 
             if doc.file_type == "pdf":
                 book_data = extract_pdf_book(storage_path, on_progress=on_extract_progress)
@@ -163,7 +195,6 @@ def process_document_pipeline(document_id: str):
                 return
 
             # 2. Chunking
-            _update_stage(db, doc, "Segmenting document into passages...", 28)
             raw_chunks = chunk_document(pages)
             if not raw_chunks:
                 doc.processing_status = "failed"
@@ -172,48 +203,61 @@ def process_document_pipeline(document_id: str):
                 db.commit()
                 return
 
-            # 3. Dense Embeddings (batched for whole books)
-            chunk_texts = [c["text_content"] for c in raw_chunks]
-            total_chunks = len(chunk_texts)
-            _update_stage(db, doc, f"Embedding 0/{total_chunks} passages...", 32)
+            # 3. Dense Embeddings (only when SentenceTransformer is installed locally; skipped cleanly on serverless)
+            total_chunks = len(raw_chunks)
+            has_dense_model = get_embedding_model() is not None
+            embeddings: Optional[List[List[float]]] = None
+            if has_dense_model:
+                chunk_texts = [c["text_content"] for c in raw_chunks]
+                _update_stage(db, doc, f"Embedding 0/{total_chunks} passages...", 32)
+                last_committed_pct[0] = 32
 
-            def on_embed_progress(done: int, total: int):
-                pct = 32 + int((done / max(1, total)) * 45)
-                _update_stage(db, doc, f"Embedding passages ({done}/{total})...", pct)
+                def on_embed_progress(done: int, total: int):
+                    pct = 32 + int((done / max(1, total)) * 45)
+                    if pct - last_committed_pct[0] >= min_pct_step or done == total:
+                        last_committed_pct[0] = pct
+                        _update_stage(db, doc, f"Embedding passages ({done}/{total})...", pct)
 
-            embeddings = retrieval_engine.encode_embeddings(
-                chunk_texts,
-                batch_size=64,
-                on_progress=on_embed_progress,
-            )
-
-            # 4. Save Chunks to Database in batches
-            _update_stage(db, doc, f"Indexing {total_chunks} passages...", 80)
-            batch_records: List[DocumentChunk] = []
-            for i, c in enumerate(raw_chunks):
-                batch_records.append(
-                    DocumentChunk(
-                        document_id=doc.id,
-                        course_id=doc.course_id,
-                        chunk_index=c["chunk_index"],
-                        text_content=c["text_content"],
-                        word_count=c["word_count"],
-                        page_number=c.get("page_number"),
-                        start_char=c.get("start_char"),
-                        end_char=c.get("end_char"),
-                        embedding_vector=json.dumps(embeddings[i]),
-                    )
+                embeddings = retrieval_engine.encode_embeddings(
+                    chunk_texts,
+                    batch_size=64,
+                    on_progress=on_embed_progress,
                 )
-                if len(batch_records) >= 250:
-                    db.add_all(batch_records)
-                    db.flush()
-                    batch_records.clear()
 
-            if batch_records:
-                db.add_all(batch_records)
-                db.flush()
+            # 4. Bulk-insert chunks in fast 500-row batches without unneeded ORM overhead
+            chunk_mappings = []
+            now_ts = utc_now()
+            for i, c in enumerate(raw_chunks):
+                chunk_mappings.append({
+                    "id": generate_uuid(),
+                    "document_id": doc.id,
+                    "course_id": doc.course_id,
+                    "topic_id": None,
+                    "chunk_index": c["chunk_index"],
+                    "text_content": c["text_content"],
+                    "word_count": c["word_count"],
+                    "page_number": c.get("page_number"),
+                    "start_char": c.get("start_char"),
+                    "end_char": c.get("end_char"),
+                    "embedding_vector": json.dumps(embeddings[i]) if embeddings is not None else None,
+                    "created_at": now_ts,
+                })
+                if len(chunk_mappings) >= 500:
+                    db.bulk_insert_mappings(DocumentChunk, chunk_mappings)
+                    chunk_mappings.clear()
+
+            if chunk_mappings:
+                db.bulk_insert_mappings(DocumentChunk, chunk_mappings)
 
             doc.chunk_count = total_chunks
+            if defer_indexing:
+                doc.processing_status = "processing"
+                doc.processing_stage = "Passages indexed. Ready for topic discovery..."
+                doc.progress_pct = 75
+                db.commit()
+                logger.info(f"Document {doc.id} ({doc.original_filename}) chunks saved ({doc.chunk_count}); deferred clustering.")
+                return
+
             _update_stage(db, doc, "Discovering topics & generating quizzes...", 88)
 
             # 5 & 6. Fit TF-IDF, run adaptive K-Means++ clustering, and generate book-grounded quizzes
@@ -304,67 +348,79 @@ async def register_document_from_storage(
 
     bucket = req.bucket or settings.SUPABASE_STORAGE_BUCKET
     tmp_path = settings.get_upload_path() / f"verify_{uuid.uuid4()}.{ext}"
+    handed_off_to_worker = False
     try:
         actual_bytes = await run_in_threadpool(
             supabase_storage.download_object_to_path, req.object_key, tmp_path, bucket
         )
         checksum = await run_in_threadpool(compute_sha256, tmp_path)
+
+        if actual_bytes == 0:
+            supabase_storage.delete_object(req.object_key, bucket=bucket)
+            raise StudyPalException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                code="EMPTY_FILE",
+                message="Uploaded file is empty.",
+            )
+
+        existing = db.query(Document).filter(
+            Document.course_id == course.id,
+            Document.content_checksum == checksum,
+        ).first()
+        if existing:
+            if existing.processing_status == "failed":
+                old_sb = supabase_storage.parse_storage_ref(existing.storage_identifier)
+                if old_sb:
+                    supabase_storage.delete_object(old_sb[1], bucket=old_sb[0])
+                db.delete(existing)
+                db.commit()
+            else:
+                supabase_storage.delete_object(req.object_key, bucket=bucket)
+                raise StudyPalException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    code="DUPLICATE_DOCUMENT",
+                    message=f"This document has already been uploaded to this course ('{existing.original_filename}').",
+                )
+
+        document = Document(
+            course_id=course.id,
+            original_filename=filename,
+            storage_identifier=f"sb://{bucket}/{req.object_key}",
+            file_type=ext,
+            file_size_bytes=actual_bytes,
+            content_checksum=checksum,
+            processing_status="pending",
+            processing_stage="Queued for processing...",
+            progress_pct=0,
+        )
+        db.add(document)
+        db.commit()
+        db.refresh(document)
+
+        handed_off_to_worker = True
+        if os.getenv("VERCEL") or os.getenv("VERCEL_ENV"):
+            await run_in_threadpool(
+                process_document_pipeline,
+                document.id,
+                req.defer_indexing,
+                tmp_path,
+            )
+            db.refresh(document)
+        else:
+            background_tasks.add_task(
+                process_document_pipeline,
+                document.id,
+                req.defer_indexing,
+                tmp_path,
+            )
+
+        return _to_document_out(document)
     finally:
-        if tmp_path.exists():
+        if not handed_off_to_worker and tmp_path.exists():
             try:
                 tmp_path.unlink()
             except Exception:
                 pass
-
-    if actual_bytes == 0:
-        supabase_storage.delete_object(req.object_key, bucket=bucket)
-        raise StudyPalException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            code="EMPTY_FILE",
-            message="Uploaded file is empty.",
-        )
-
-    existing = db.query(Document).filter(
-        Document.course_id == course.id,
-        Document.content_checksum == checksum,
-    ).first()
-    if existing:
-        if existing.processing_status == "failed":
-            old_sb = supabase_storage.parse_storage_ref(existing.storage_identifier)
-            if old_sb:
-                supabase_storage.delete_object(old_sb[1], bucket=old_sb[0])
-            db.delete(existing)
-            db.commit()
-        else:
-            supabase_storage.delete_object(req.object_key, bucket=bucket)
-            raise StudyPalException(
-                status_code=status.HTTP_409_CONFLICT,
-                code="DUPLICATE_DOCUMENT",
-                message=f"This document has already been uploaded to this course ('{existing.original_filename}').",
-            )
-
-    document = Document(
-        course_id=course.id,
-        original_filename=filename,
-        storage_identifier=f"sb://{bucket}/{req.object_key}",
-        file_type=ext,
-        file_size_bytes=actual_bytes,
-        content_checksum=checksum,
-        processing_status="pending",
-        processing_stage="Queued for processing...",
-        progress_pct=0,
-    )
-    db.add(document)
-    db.commit()
-    db.refresh(document)
-
-    if os.getenv("VERCEL") or os.getenv("VERCEL_ENV"):
-        await run_in_threadpool(process_document_pipeline, document.id)
-        db.refresh(document)
-    else:
-        background_tasks.add_task(process_document_pipeline, document.id)
-
-    return _to_document_out(document)
 
 
 @router.post("/courses/{course_id}/documents", response_model=DocumentOut, status_code=status.HTTP_202_ACCEPTED)
@@ -372,6 +428,7 @@ async def upload_document(
     course_id: str,
     background_tasks: BackgroundTasks,
     file: UploadFile = File(...),
+    defer_indexing: bool = Query(default=False),
     course: Course = Depends(get_user_course),
     db: Session = Depends(get_db),
 ):
@@ -477,10 +534,10 @@ async def upload_document(
     db.refresh(document)
 
     if os.getenv("VERCEL") or os.getenv("VERCEL_ENV"):
-        await run_in_threadpool(process_document_pipeline, document.id)
+        await run_in_threadpool(process_document_pipeline, document.id, defer_indexing)
         db.refresh(document)
     else:
-        background_tasks.add_task(process_document_pipeline, document.id)
+        background_tasks.add_task(process_document_pipeline, document.id, defer_indexing)
 
     return _to_document_out(document)
 
@@ -650,3 +707,38 @@ async def reprocess_document(
     else:
         background_tasks.add_task(process_document_pipeline, doc.id)
     return doc
+
+
+@router.post("/documents/{document_id}/complete-indexing", response_model=DocumentOut)
+async def complete_document_indexing(
+    document_id: str,
+    db: Session = Depends(get_db),
+):
+    """Resume and finish indexing for an interrupted or deferred document without re-uploading."""
+    doc = _get_document_or_404(document_id, db)
+
+    if doc.chunk_count == 0:
+        await run_in_threadpool(process_document_pipeline, doc.id, True)
+        db.refresh(doc)
+        if doc.processing_status == "failed" or doc.chunk_count == 0:
+            return _to_document_out(doc)
+
+    with get_course_lock(doc.course_id):
+        has_topics = db.query(Topic.id).filter(Topic.course_id == doc.course_id).first() is not None
+        if not has_topics:
+            sync_course_topics_and_quizzes(db, doc.course_id, skip_quizzes=True)
+        generate_questions_for_course(
+            db,
+            doc.course_id,
+            questions_per_topic=6,
+            replace_extracted=False,
+        )
+        doc = _get_document_or_404(document_id, db)
+        doc.processing_status = "completed"
+        doc.processing_stage = "Ready"
+        doc.progress_pct = 100
+        doc.error_message = None
+        doc.completed_at = datetime.now(timezone.utc)
+        db.commit()
+        db.refresh(doc)
+        return _to_document_out(doc)

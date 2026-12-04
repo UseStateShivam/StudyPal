@@ -1,5 +1,6 @@
 """Health and readiness monitoring endpoints."""
 
+import os
 from fastapi import APIRouter, Depends
 from sqlalchemy.orm import Session
 from sqlalchemy import text
@@ -37,4 +38,5 @@ def readiness(db: Session = Depends(get_db)):
         "storage_mode": "ephemeral_serverless_sqlite" if is_ephemeral else "persistent_database",
         "supabase_storage_enabled": sb_storage,
         "dense_embeddings_available": get_embedding_model() is not None,
+        "serverless_sync": bool(os.getenv("VERCEL") or os.getenv("VERCEL_ENV")),
     }

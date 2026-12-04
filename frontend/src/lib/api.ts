@@ -17,22 +17,34 @@ export const api = axios.create({
 export function getApiErrorMessage(err: unknown, fallback: string): string {
   const anyErr = err as {
     response?: {
-      data?: {
-        error?: { message?: string } | string;
-        detail?: { message?: string } | string;
-      };
+      data?:
+        | string
+        | {
+            error?: { message?: string } | string;
+            detail?: { message?: string } | string;
+          };
     };
     message?: string;
   };
 
   const data = anyErr?.response?.data;
-  if (data?.error) {
-    if (typeof data.error === 'string') return data.error;
-    if (data.error.message) return data.error.message;
-  }
-  if (data?.detail) {
-    if (typeof data.detail === 'string') return data.detail;
-    if (data.detail.message) return data.detail.message;
+  if (typeof data === 'string') {
+    const trimmed = data.trim();
+    if (trimmed) {
+      if (trimmed.includes('FUNCTION_INVOCATION_TIMEOUT') || trimmed.includes('An error occurred with your deployment')) {
+        return 'Serverless execution timed out while indexing this large PDF. Refresh the document card and click "Finish Indexing" to resume from saved passages without re-uploading.';
+      }
+      return trimmed.length > 220 ? `${trimmed.slice(0, 220)}...` : trimmed;
+    }
+  } else if (data) {
+    if (data.error) {
+      if (typeof data.error === 'string') return data.error;
+      if (data.error.message) return data.error.message;
+    }
+    if (data.detail) {
+      if (typeof data.detail === 'string') return data.detail;
+      if (data.detail.message) return data.detail.message;
+    }
   }
   return anyErr?.message || fallback;
 }

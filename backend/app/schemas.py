@@ -93,6 +93,7 @@ class DocumentFromStorageRequest(BaseModel):
     object_key: str = Field(min_length=1, max_length=500)
     bucket: Optional[str] = None
     file_size_bytes: int = Field(ge=1)
+    defer_indexing: bool = False
 
 
 class DocumentOut(BaseModel):
@@ -208,6 +209,7 @@ class TopicRelatedContentOut(BaseModel):
 
 class ReclusterRequest(BaseModel):
     n_clusters: Optional[int] = Field(default=None, ge=2, le=20)
+    generate_quizzes: bool = True
 
 
 class ReclusterResult(BaseModel):

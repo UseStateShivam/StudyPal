@@ -2,6 +2,7 @@
 
 from typing import List, Optional
 from fastapi import APIRouter, Depends, status
+from sqlalchemy import func
 from sqlalchemy.orm import Session
 from app.db.session import get_db
 from app.db.models import Course, User, Document, Topic, DocumentChunk, QuizQuestion
@@ -34,6 +35,51 @@ def _build_course_out(course: Course, db: Session) -> CourseOut:
     )
 
 
+def _build_courses_out(courses: List[Course], db: Session) -> List[CourseOut]:
+    if not courses:
+        return []
+    cids = [c.id for c in courses]
+    doc_counts = dict(
+        db.query(Document.course_id, func.count(Document.id))
+        .filter(Document.course_id.in_(cids))
+        .group_by(Document.course_id)
+        .all()
+    )
+    topic_counts = dict(
+        db.query(Topic.course_id, func.count(Topic.id))
+        .filter(Topic.course_id.in_(cids))
+        .group_by(Topic.course_id)
+        .all()
+    )
+    chunk_counts = dict(
+        db.query(DocumentChunk.course_id, func.count(DocumentChunk.id))
+        .filter(DocumentChunk.course_id.in_(cids))
+        .group_by(DocumentChunk.course_id)
+        .all()
+    )
+    question_counts = dict(
+        db.query(QuizQuestion.course_id, func.count(QuizQuestion.id))
+        .filter(QuizQuestion.course_id.in_(cids), QuizQuestion.is_active == True)
+        .group_by(QuizQuestion.course_id)
+        .all()
+    )
+    return [
+        CourseOut(
+            id=c.id,
+            owner_id=c.owner_id,
+            name=c.name,
+            description=c.description,
+            created_at=c.created_at,
+            updated_at=c.updated_at,
+            document_count=int(doc_counts.get(c.id, 0)),
+            topic_count=int(topic_counts.get(c.id, 0)),
+            chunk_count=int(chunk_counts.get(c.id, 0)),
+            question_count=int(question_counts.get(c.id, 0)),
+        )
+        for c in courses
+    ]
+
+
 @router.post("", response_model=CourseOut, status_code=status.HTTP_201_CREATED)
 def create_course(
     course_in: CourseCreate,
@@ -62,7 +108,7 @@ def list_courses(
     if explicit_user is not None:
         query = query.filter(Course.owner_id == explicit_user.id)
     courses = query.order_by(Course.created_at.desc()).all()
-    return [_build_course_out(c, db) for c in courses]
+    return _build_courses_out(courses, db)
 
 
 @router.get("/{course_id}", response_model=CourseOut)

@@ -3,7 +3,7 @@
 from typing import List, Dict, Any
 from fastapi import APIRouter, Depends
 from sqlalchemy import func
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, defer
 from app.db.session import get_db
 from app.db.models import Topic, DocumentChunk, Document, Course, QuizQuestion
 from app.schemas import (
@@ -46,6 +46,7 @@ def _enrich_topic_out(topic: Topic, db: Session) -> TopicOut:
     if not summary and chunk_count > 0:
         sample_chunks = (
             db.query(DocumentChunk)
+            .options(defer(DocumentChunk.embedding_vector))
             .filter(DocumentChunk.topic_id == topic.id)
             .order_by(DocumentChunk.page_number.asc(), DocumentChunk.chunk_index.asc())
             .limit(6)
@@ -73,6 +74,69 @@ def _enrich_topic_out(topic: Topic, db: Session) -> TopicOut:
     )
 
 
+def _enrich_topics_batch(topics: List[Topic], course_id: str, db: Session) -> List[TopicOut]:
+    if not topics:
+        return []
+    chunk_stats = {
+        row[0]: (int(row[1] or 0), row[2], row[3])
+        for row in (
+            db.query(
+                DocumentChunk.topic_id,
+                func.count(DocumentChunk.id),
+                func.min(DocumentChunk.page_number),
+                func.max(DocumentChunk.page_number),
+            )
+            .filter(DocumentChunk.course_id == course_id, DocumentChunk.topic_id.isnot(None))
+            .group_by(DocumentChunk.topic_id)
+            .all()
+        )
+    }
+    q_counts = {
+        row[0]: int(row[1] or 0)
+        for row in (
+            db.query(QuizQuestion.topic_id, func.count(QuizQuestion.id))
+            .filter(QuizQuestion.course_id == course_id, QuizQuestion.is_active == True)
+            .group_by(QuizQuestion.topic_id)
+            .all()
+        )
+    }
+    results: List[TopicOut] = []
+    for topic in topics:
+        chunk_count, page_start, page_end = chunk_stats.get(topic.id, (0, None, None))
+        summary = topic.summary
+        if not summary and chunk_count > 0:
+            sample_chunks = (
+                db.query(DocumentChunk)
+                .options(defer(DocumentChunk.embedding_vector))
+                .filter(DocumentChunk.topic_id == topic.id)
+                .order_by(DocumentChunk.page_number.asc(), DocumentChunk.chunk_index.asc())
+                .limit(6)
+                .all()
+            )
+            kw_list = [k.strip() for k in (topic.keywords or "").split(",") if k.strip()]
+            summary = extract_topic_summary(
+                [{"text_content": c.text_content} for c in sample_chunks],
+                keywords=kw_list,
+            )
+        results.append(
+            TopicOut(
+                id=topic.id,
+                course_id=topic.course_id,
+                cluster_index=topic.cluster_index,
+                label=topic.label,
+                is_custom_label=topic.is_custom_label,
+                keywords=topic.keywords,
+                summary=summary,
+                chunk_count=chunk_count,
+                page_start=page_start,
+                page_end=page_end,
+                question_count=q_counts.get(topic.id, 0),
+                created_at=topic.created_at,
+            )
+        )
+    return results
+
+
 @router.get("/courses/{course_id}/topics", response_model=List[TopicOut])
 def list_topics(
     course: Course = Depends(get_user_course),
@@ -80,7 +144,7 @@ def list_topics(
 ):
     """List all discovered topics for a course."""
     topics = db.query(Topic).filter(Topic.course_id == course.id).order_by(Topic.cluster_index.asc()).all()
-    return [_enrich_topic_out(t, db) for t in topics]
+    return _enrich_topics_batch(topics, course.id, db)
 
 
 @router.post("/courses/{course_id}/topics/recluster", response_model=ReclusterResult)
@@ -94,7 +158,8 @@ def recluster_course_topics(
         db=db,
         course_id=course.id,
         n_clusters=req.n_clusters,
-        replace_extracted_quizzes=True,
+        replace_extracted_quizzes=req.generate_quizzes,
+        skip_quizzes=not req.generate_quizzes,
     )
     topics = db.query(Topic).filter(Topic.course_id == course.id).order_by(Topic.cluster_index.asc()).all()
     return ReclusterResult(
@@ -102,7 +167,7 @@ def recluster_course_topics(
         status=res.get("status", "success"),
         n_clusters=res.get("n_clusters", len(topics)),
         silhouette_score=round(float(res.get("silhouette_score", 0.0)), 4),
-        topics=[_enrich_topic_out(t, db) for t in topics],
+        topics=_enrich_topics_batch(topics, course.id, db),
     )
 
 
@@ -148,6 +213,7 @@ def get_topic_related_content(
 
     all_chunks = (
         db.query(DocumentChunk)
+        .options(defer(DocumentChunk.embedding_vector))
         .filter(DocumentChunk.topic_id == topic.id)
         .order_by(DocumentChunk.document_id.asc(), DocumentChunk.page_number.asc(), DocumentChunk.chunk_index.asc())
         .all()

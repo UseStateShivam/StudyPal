@@ -14,6 +14,7 @@ from app.db.models import (
     QuizAttempt,
     LearnerTopicState,
     DocumentChunk,
+    Document,
     User,
     Topic,
 )
@@ -93,6 +94,26 @@ def generate_course_quizzes(
         questions_per_topic=req.questions_per_topic,
         replace_extracted=req.replace_extracted,
     )
+    # Finalize any course documents whose chunk extraction & topic clustering are complete
+    pending_docs = (
+        db.query(Document)
+        .filter(
+            Document.course_id == course.id,
+            Document.processing_status == "processing",
+            Document.chunk_count > 0,
+        )
+        .all()
+    )
+    if pending_docs:
+        now_ts = datetime.now(timezone.utc)
+        for pd in pending_docs:
+            pd.processing_status = "completed"
+            pd.processing_stage = "Ready"
+            pd.progress_pct = 100
+            pd.error_message = None
+            pd.completed_at = now_ts
+        db.commit()
+
     return QuizGenerateResult(
         course_id=course.id,
         generated_count=res["generated_count"],

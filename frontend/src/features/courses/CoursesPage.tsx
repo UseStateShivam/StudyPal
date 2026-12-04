@@ -50,18 +50,36 @@ export const CoursesPage: React.FC = () => {
   const [confirmDeleteCourseId, setConfirmDeleteCourseId] = useState<string | null>(null);
 
   // Multi-file upload & multi-phase indexing UX
+  const [serverlessSync, setServerlessSync] = useState(false);
   const [isUploading, setIsUploading] = useState(false);
   const [uploadPhase, setUploadPhase] = useState<'transfer' | 'indexing'>('transfer');
+  const [indexingStep, setIndexingStep] = useState<'idle' | 'extracting' | 'clustering' | 'quizzes'>('idle');
   const [uploadPct, setUploadPct] = useState(0);
   const [uploadFilename, setUploadFilename] = useState<string | null>(null);
   const [uploadQueuePos, setUploadQueuePos] = useState<{ current: number; total: number } | null>(null);
   const [indexingElapsedSec, setIndexingElapsedSec] = useState(0);
   const [uploadError, setUploadError] = useState<string | null>(null);
   const [isDragging, setIsDragging] = useState(false);
+  const [finishingDocId, setFinishingDocId] = useState<string | null>(null);
   const [confirmDeleteDocId, setConfirmDeleteDocId] = useState<string | null>(null);
 
   // Book reader drawer
   const [readerDocId, setReaderDocId] = useState<string | null>(null);
+
+  useEffect(() => {
+    let cancelled = false;
+    api
+      .get<{ serverless_sync?: boolean }>('/health/ready', { baseURL: '/' })
+      .then((res) => {
+        if (!cancelled) {
+          setServerlessSync(Boolean(res.data?.serverless_sync));
+        }
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, []);
 
   useEffect(() => {
     if (searchParams.get('new') === '1') {
@@ -112,9 +130,9 @@ export const CoursesPage: React.FC = () => {
     (d) => d.processing_status === 'pending' || d.processing_status === 'processing'
   );
 
-  // Auto-poll while any document is pending or processing
+  // Auto-poll while any document is pending or processing in persistent background mode
   useEffect(() => {
-    if (!activeCourse?.id || !hasBusyDocs) return;
+    if (!activeCourse?.id || !hasBusyDocs || serverlessSync) return;
 
     const timer = setInterval(async () => {
       try {
@@ -132,7 +150,7 @@ export const CoursesPage: React.FC = () => {
     }, 1500);
 
     return () => clearInterval(timer);
-  }, [activeCourse?.id, hasBusyDocs, refreshCourses]);
+  }, [activeCourse?.id, hasBusyDocs, serverlessSync, refreshCourses]);
 
   const handleCreateCourse = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -183,11 +201,13 @@ export const CoursesPage: React.FC = () => {
       for (let i = 0; i < files.length; i++) {
         const file = files[i];
         setUploadPhase('transfer');
+        setIndexingStep('idle');
         setUploadPct(0);
         setUploadFilename(file.name);
         setUploadQueuePos(files.length > 1 ? { current: i + 1, total: files.length } : null);
 
         try {
+          let uploadedDoc: DocumentItem | null = null;
           // 1. Check if direct Supabase Storage signed upload is enabled (lifts Vercel 4.5 MB limit to 50 MB)
           let usedDirect = false;
           try {
@@ -207,18 +227,25 @@ export const CoursesPage: React.FC = () => {
                     setUploadPct(pct);
                     if (pct >= 100) {
                       setUploadPhase('indexing');
+                      setIndexingStep('extracting');
                     }
                   }
                 },
               });
               setUploadPct(100);
               setUploadPhase('indexing');
-              await api.post(`/courses/${activeCourse.id}/documents/from-storage`, {
-                original_filename: file.name,
-                object_key: presignRes.data.object_key,
-                bucket: presignRes.data.bucket,
-                file_size_bytes: file.size,
-              });
+              setIndexingStep('extracting');
+              const fromStorageRes = await api.post<DocumentItem>(
+                `/courses/${activeCourse.id}/documents/from-storage`,
+                {
+                  original_filename: file.name,
+                  object_key: presignRes.data.object_key,
+                  bucket: presignRes.data.bucket,
+                  file_size_bytes: file.size,
+                  defer_indexing: serverlessSync,
+                }
+              );
+              uploadedDoc = fromStorageRes.data;
             }
           } catch (directErr) {
             // If presign itself failed with validation (e.g. > 50 MB / unsupported ext), surface it; otherwise fall back
@@ -234,7 +261,10 @@ export const CoursesPage: React.FC = () => {
           if (!usedDirect) {
             const formData = new FormData();
             formData.append('file', file);
-            await api.post(`/courses/${activeCourse.id}/documents`, formData, {
+            const uploadUrl = serverlessSync
+              ? `/courses/${activeCourse.id}/documents?defer_indexing=true`
+              : `/courses/${activeCourse.id}/documents`;
+            const mpRes = await api.post<DocumentItem>(uploadUrl, formData, {
               headers: { 'Content-Type': 'multipart/form-data' },
               onUploadProgress: (evt) => {
                 if (evt.total) {
@@ -242,9 +272,25 @@ export const CoursesPage: React.FC = () => {
                   setUploadPct(pct);
                   if (pct >= 100) {
                     setUploadPhase('indexing');
+                    setIndexingStep('extracting');
                   }
                 }
               },
+            });
+            uploadedDoc = mpRes.data;
+          }
+
+          // When serverless split-stage indexing is active, run topic clustering & quiz generation in fast discrete calls
+          if (serverlessSync && uploadedDoc && uploadedDoc.processing_status !== 'completed') {
+            setUploadPhase('indexing');
+            setIndexingStep('clustering');
+            await api.post(`/courses/${activeCourse.id}/topics/recluster`, {
+              generate_quizzes: false,
+            });
+            setIndexingStep('quizzes');
+            await api.post(`/courses/${activeCourse.id}/quizzes/generate`, {
+              questions_per_topic: 6,
+              replace_extracted: false,
             });
           }
         } catch (err) {
@@ -260,6 +306,7 @@ export const CoursesPage: React.FC = () => {
     } finally {
       setIsUploading(false);
       setUploadPhase('transfer');
+      setIndexingStep('idle');
       setUploadPct(0);
       setUploadFilename(null);
       setUploadQueuePos(null);
@@ -300,8 +347,24 @@ export const CoursesPage: React.FC = () => {
     try {
       await api.post(`/documents/${docId}/reprocess`);
       await loadDocuments(activeCourse.id);
+      await refreshCourses(activeCourse.id);
     } catch (err) {
       setUploadError(getApiErrorMessage(err, 'Failed to start reprocessing'));
+    }
+  };
+
+  const handleCompleteIndexing = async (docId: string) => {
+    if (!activeCourse) return;
+    setUploadError(null);
+    setFinishingDocId(docId);
+    try {
+      await api.post(`/documents/${docId}/complete-indexing`);
+      await loadDocuments(activeCourse.id);
+      await refreshCourses(activeCourse.id);
+    } catch (err) {
+      setUploadError(getApiErrorMessage(err, 'Failed to finish indexing'));
+    } finally {
+      setFinishingDocId(null);
     }
   };
 
@@ -557,20 +620,65 @@ export const CoursesPage: React.FC = () => {
                         <div className="flex items-center justify-between text-xs font-semibold text-cobalt-900">
                           <span className="inline-flex items-center gap-2 truncate">
                             <Loader2 className="w-4 h-4 animate-spin text-cobalt-700 shrink-0" />
-                            <span>Step 2/2 · Processing &amp; Indexing {uploadFilename}</span>
+                            <span>
+                              Step 2/2 ·{' '}
+                              {indexingStep === 'clustering'
+                                ? `Discovering Topics for ${uploadFilename}`
+                                : indexingStep === 'quizzes'
+                                ? `Generating Quizzes & Finalizing ${uploadFilename}`
+                                : `Extracting & Segmenting ${uploadFilename}`}
+                            </span>
                           </span>
                           <span className="font-mono text-cobalt-700 shrink-0">
                             {indexingElapsedSec}s elapsed
                           </span>
                         </div>
                         <div className="w-full h-1.5 bg-cobalt-100 rounded-full overflow-hidden">
-                          <div className="h-full bg-cobalt-700 w-2/3 animate-pulse rounded-full" />
+                          <div
+                            className={`h-full bg-cobalt-700 rounded-full transition-all duration-300 ${
+                              indexingStep === 'quizzes'
+                                ? 'w-5/6'
+                                : indexingStep === 'clustering'
+                                ? 'w-3/5'
+                                : 'w-1/3 animate-pulse'
+                            }`}
+                          />
                         </div>
                         <ul className="grid grid-cols-1 sm:grid-cols-2 gap-1 text-[11px] text-cobalt-900">
-                          <li>1. Extracting page text &amp; TOC (PyMuPDF)</li>
-                          <li>2. Segmenting 200-word overlapping chunks</li>
-                          <li>3. Running K-Means++ topic discovery</li>
-                          <li>4. Synthesizing book-grounded MCQs</li>
+                          <li className="flex items-center gap-1.5">
+                            {indexingStep === 'clustering' || indexingStep === 'quizzes' ? (
+                              <Check className="w-3.5 h-3.5 text-emerald-700 shrink-0" />
+                            ) : (
+                              <Loader2 className="w-3 h-3 animate-spin text-cobalt-700 shrink-0" />
+                            )}
+                            <span>1. Extract pages &amp; TOC (PyMuPDF)</span>
+                          </li>
+                          <li className="flex items-center gap-1.5">
+                            {indexingStep === 'clustering' || indexingStep === 'quizzes' ? (
+                              <Check className="w-3.5 h-3.5 text-emerald-700 shrink-0" />
+                            ) : (
+                              <Loader2 className="w-3 h-3 animate-spin text-cobalt-700 shrink-0" />
+                            )}
+                            <span>2. Segment 200-word chunks</span>
+                          </li>
+                          <li className="flex items-center gap-1.5">
+                            {indexingStep === 'quizzes' ? (
+                              <Check className="w-3.5 h-3.5 text-emerald-700 shrink-0" />
+                            ) : indexingStep === 'clustering' ? (
+                              <Loader2 className="w-3 h-3 animate-spin text-cobalt-700 shrink-0" />
+                            ) : (
+                              <span className="w-3 text-center text-ink-subtle">○</span>
+                            )}
+                            <span>3. Run K-Means++ topic discovery</span>
+                          </li>
+                          <li className="flex items-center gap-1.5">
+                            {indexingStep === 'quizzes' ? (
+                              <Loader2 className="w-3 h-3 animate-spin text-cobalt-700 shrink-0" />
+                            ) : (
+                              <span className="w-3 text-center text-ink-subtle">○</span>
+                            )}
+                            <span>4. Synthesize book-grounded MCQs</span>
+                          </li>
                         </ul>
                       </div>
                     )}
@@ -695,9 +803,28 @@ export const CoursesPage: React.FC = () => {
                               </>
                             )}
                             {(doc.processing_status === 'pending' || doc.processing_status === 'processing') && (
-                              <span className="inline-flex items-center gap-1 text-xs font-medium text-amber-800 bg-amber-50 border border-amber-200 px-2.5 py-1 rounded-full">
-                                <Clock className="w-3.5 h-3.5 animate-spin" /> Indexing
-                              </span>
+                              <>
+                                <span className="inline-flex items-center gap-1 text-xs font-medium text-amber-800 bg-amber-50 border border-amber-200 px-2.5 py-1 rounded-full">
+                                  <Clock className="w-3.5 h-3.5 animate-spin" /> Indexing
+                                </span>
+                                {(serverlessSync || doc.chunk_count > 0) && (
+                                  <button
+                                    type="button"
+                                    onClick={() => handleCompleteIndexing(doc.id)}
+                                    disabled={finishingDocId === doc.id}
+                                    className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-semibold bg-cobalt-700 hover:bg-cobalt-800 text-white rounded-md transition disabled:opacity-60"
+                                  >
+                                    {finishingDocId === doc.id ? (
+                                      <>
+                                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                                        Finalizing...
+                                      </>
+                                    ) : (
+                                      <>Finish Indexing</>
+                                    )}
+                                  </button>
+                                )}
+                              </>
                             )}
                             {doc.processing_status === 'failed' && (
                               <span className="inline-flex items-center gap-1 text-xs font-medium text-red-800 bg-red-50 border border-red-200 px-2.5 py-1 rounded-full">
@@ -746,7 +873,7 @@ export const CoursesPage: React.FC = () => {
                         </div>
 
                         {(doc.processing_status === 'pending' || doc.processing_status === 'processing') && (
-                          <div className="space-y-1 pt-1">
+                          <div className="space-y-1.5 pt-1">
                             <div className="flex items-center justify-between text-xs text-ink-muted">
                               <span>{doc.processing_stage || 'Processing document...'}</span>
                               <span className="font-mono">{doc.progress_pct}%</span>
@@ -757,6 +884,12 @@ export const CoursesPage: React.FC = () => {
                                 style={{ width: `${Math.max(5, doc.progress_pct)}%` }}
                               />
                             </div>
+                            {doc.chunk_count > 0 && serverlessSync && (
+                              <p className="text-[11px] text-amber-800">
+                                {doc.chunk_count} passages are already saved in PostgreSQL. Click{' '}
+                                <strong>Finish Indexing</strong> above to complete topic/quiz setup without re-uploading.
+                              </p>
+                            )}
                           </div>
                         )}
 

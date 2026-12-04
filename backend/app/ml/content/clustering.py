@@ -52,7 +52,7 @@ BOOK_BOILERPLATE_STOPWORDS = set(ENGLISH_STOP_WORDS) | {
     "http", "https", "www", "com", "org", "edu", "available", "page", "url",
     "mitigate", "mitigates", "optimize", "optimizes", "optimized", "install", "configure",
     "compute", "computes", "measure", "measures", "evaluate", "evaluates",
-    "predict", "predicts", "generate", "generates", "within-cluster", "sum",
+    "predict", "predicts", "generate", "generates", "within", "cluster", "sum",
     "poor", "bad", "weak", "strong", "heavy", "heavily", "wide", "widely",
     "total", "entire", "full", "common", "commonly", "frequently", "usually",
 }
@@ -676,23 +676,27 @@ class TopicClusterer:
                 ],
             }
 
-        vectors = []
-        for c in chunks:
-            emb = c.get("embedding_vector")
-            if isinstance(emb, str) and emb:
-                try:
-                    vectors.append(json.loads(emb))
-                except Exception:
+        has_dense = any(c.get("embedding_vector") for c in chunks)
+        X: Optional[np.ndarray] = None
+        if has_dense:
+            vectors = []
+            for c in chunks:
+                emb = c.get("embedding_vector")
+                if isinstance(emb, str) and emb:
+                    try:
+                        vectors.append(json.loads(emb))
+                    except Exception:
+                        vectors.append([0.0] * 384)
+                elif isinstance(emb, list):
+                    vectors.append(emb)
+                else:
                     vectors.append([0.0] * 384)
-            elif isinstance(emb, list):
-                vectors.append(emb)
-            else:
-                vectors.append([0.0] * 384)
-
-        X = np.asarray(vectors, dtype=np.float32)
+            candidate_X = np.asarray(vectors, dtype=np.float32)
+            if candidate_X.shape[0] == n_chunks and not np.allclose(candidate_X, 0.0):
+                X = candidate_X
 
         # Fallback to TF-IDF + TruncatedSVD (LSA) when dense embeddings are unavailable (e.g. serverless)
-        if X.shape[0] == n_chunks and np.allclose(X, 0.0):
+        if X is None:
             logger.info("Dense embeddings unavailable; using TF-IDF + SVD representations for topic clustering.")
             texts = [c["text_content"] for c in chunks]
             tfidf_vec = TfidfVectorizer(
